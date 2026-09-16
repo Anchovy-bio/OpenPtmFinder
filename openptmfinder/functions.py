@@ -1,5 +1,6 @@
 import ast
 import re
+import gc
 import json
 import logging
 import pandas as pd
@@ -11,7 +12,7 @@ from pyteomics import pepxml, mzml, fasta
 from xml.etree import ElementTree as ET
 from deeplc import DeepLC
 from scipy import stats as scipy_stats
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures import ProcessPoolExecutor, as_completed, wait, FIRST_COMPLETED
 from scipy.optimize import curve_fit
 from tqdm import tqdm
 from Bio import pairwise2
@@ -20,6 +21,51 @@ from typing import List, Literal, Optional, Sequence
 
 
 logger = logging.getLogger(__name__)
+
+
+def _release_memory():
+    """Return freed memory to the OS, not just to the Python allocator.
+
+    gc.collect() breaks reference cycles; malloc_trim(0) then releases the
+    free pages at the top of the glibc heap. Without this, peak RSS of the
+    pipeline stays at its historical maximum for the whole run, which is
+    what blows up the memory footprint of LATER parallel stages.
+    """
+    gc.collect()
+    try:
+        import ctypes
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
+
+
+def _bounded_completed(executor, call_iter, max_inflight):
+    """Lazily submit (key, fn, args) tasks, keeping at most `max_inflight`
+    queued in the executor; yield (key, future) in completion order.
+
+    A submitted-but-not-yet-started work item holds STRONG references to its
+    arguments in the parent process, so submitting hundreds of tasks that
+    carry DataFrame chunks pins the whole dataset in memory until the last
+    task starts. Bounding the in-flight window caps the parent-side pending
+    memory at ~max_inflight chunks; completed futures are popped (and their
+    results released) as soon as they are consumed.
+    """
+    pending = {}
+    exhausted = False
+    while pending or not exhausted:
+        while not exhausted and len(pending) < max_inflight:
+            try:
+                key, fn, args = next(call_iter)
+            except StopIteration:
+                exhausted = True
+            else:
+                pending[executor.submit(fn, *args)] = key
+        if not pending:
+            break
+        done, _ = wait(list(pending), return_when=FIRST_COMPLETED)
+        for fut in done:
+            key = pending.pop(fut)
+            yield key, fut
 
 
 def load_unimod_interpretations(interpretation_file):
@@ -253,32 +299,37 @@ def cataloque_create(unimod, name_of_modification, type_of_modification, link_da
         return None, None
 
     
-def process_single_mzml(file_path, sub_df, output_temp_file):
+def process_single_mzml(file_path, spectrum_indices, file_name, output_temp_file):
+    """Extract m/z and intensity arrays for 1-based spectrum indices.
+
+    Arguments are deliberately compact (int array + strings): the per-file
+    catalogue slice is materialized lazily at submission time, and the worker
+    receives only the spectrum indices it needs instead of a pickled
+    sub-DataFrame copy.
+    """
     result_rows = []
-    error_message = None
     try:
         with mzml.read(file_path, use_index=True) as file:
-            spectrum_indices = (sub_df['index spectrum'] - 1).astype(int).tolist()
-            for original_index, spectrum_index in zip(sub_df.index, spectrum_indices):
+            for spectrum_index in spectrum_indices:
+                spectrum_index = int(spectrum_index)
                 try:
-                    spectrum = file[spectrum_index]
+                    spectrum = file[spectrum_index - 1]
                     result_rows.append({
-                        'file_name': sub_df['file_name'].unique()[0],
-                        'index spectrum': spectrum_index + 1,
+                        'file_name': file_name,
+                        'index spectrum': spectrum_index,
                         'intensity': spectrum.get('intensity array'),
                         'm/z': spectrum.get('m/z array')
                     })
                 except IndexError:
-                    error_message = f"Spectrum index {spectrum_index} out of range in file {os.path.basename(file_path)}."
-                    logger.error(error_message)
+                    logger.error(f"Spectrum index {spectrum_index - 1} out of range "
+                                 f"in file {os.path.basename(file_path)}.")
     except Exception as e:
-        error_message = f"Error processing file {file_path}: {e}"
-        logger.error(error_message)
+        logger.error(f"Error processing file {file_path}: {e}")
         return None
 
     if result_rows:
         try:
-            results_df = pd.DataFrame(result_rows)#.set_index('index')
+            results_df = pd.DataFrame(result_rows)
             results_df.to_pickle(output_temp_file)
             return output_temp_file
         except Exception as e:
@@ -291,39 +342,45 @@ def intensity(link_mzml, cataloque, output_dir, n_processes=None):
     if cataloque.empty:
         logger.warning("Input DataFrame is empty. Skipping intensity calculation.")
         return cataloque
-        
-    unique_files = cataloque['file_name'].unique()
 
     # Temporary directory for per-file results
     temp_dir = os.path.join(output_dir, 'temp_intensity_results')
     os.makedirs(temp_dir, exist_ok=True)
 
-    tasks = []
-    for f in unique_files:
-        mzml_path = os.path.join(link_mzml, f + '.mzML')
-        if not os.path.isfile(mzml_path):
-            logger.warning(f"File not found: {mzml_path}, skipping.")
-            continue
-        sub_df = cataloque[cataloque['file_name'] == f].copy()
-        temp_file_path = os.path.join(temp_dir, f"{f}.pkl")  # temporary file name
-        tasks.append((mzml_path, sub_df, temp_file_path))
+    # Per-file spectrum indices as small int arrays (the only payload the
+    # workers need). The slices are picked up lazily by _bounded_completed,
+    # so the parent never holds more than ~2*n_proc task payloads at once.
+    file_indices = {f: g.to_numpy()
+                    for f, g in cataloque.groupby('file_name', sort=False)['index spectrum']}
+
+    valid_files = []
+    for f in file_indices:
+        if os.path.isfile(os.path.join(link_mzml, f + '.mzML')):
+            valid_files.append(f)
+        else:
+            logger.warning(f"File not found: {os.path.join(link_mzml, f + '.mzML')}, skipping.")
+
+    def _calls():
+        for f in valid_files:
+            mzml_path = os.path.join(link_mzml, f + '.mzML')
+            temp_file_path = os.path.join(temp_dir, f"{f}.pkl")
+            yield mzml_path, process_single_mzml, \
+                (mzml_path, file_indices[f], f, temp_file_path)
 
     results_files = []
-    n_proc = n_processes or os.cpu_count()
-    executor = ProcessPoolExecutor(max_workers=n_proc)
-    try:
-        futures = {executor.submit(process_single_mzml, path, df, temp_path): path for path, df, temp_path in tasks}
-        for future in tqdm(as_completed(futures), total=len(futures), desc="Processing mzML files"):
-            path = futures[future]
-            try:
-                temp_file_path = future.result()
-                if temp_file_path:
-                    results_files.append(temp_file_path)
-            except Exception as e:
-                logger.error(f"An unexpected error occurred for file {path}: {e}")
-    finally:
-        # shutdown() guarantees that all worker processes are terminated
-        executor.shutdown(wait=True, cancel_futures=True)
+    n_proc = max(1, min(n_processes or os.cpu_count(), len(valid_files) or 1))
+    with ProcessPoolExecutor(max_workers=n_proc) as executor:
+        with tqdm(total=len(valid_files), desc="Processing mzML files") as pbar:
+            for path, future in _bounded_completed(executor, _calls(),
+                                                   max_inflight=2 * n_proc):
+                try:
+                    temp_file_path = future.result()
+                    if temp_file_path:
+                        results_files.append(temp_file_path)
+                except Exception as e:
+                    logger.error(f"An unexpected error occurred for file {path}: {e}")
+                pbar.update(1)
+    del file_indices
 
     # Combine results from the temporary files
     if not results_files:
@@ -331,40 +388,202 @@ def intensity(link_mzml, cataloque, output_dir, n_processes=None):
         return pd.DataFrame()
 
     logger.info("Combining results from temporary files...")
-    all_results_df = pd.DataFrame()
+    chunks = []
     for file in results_files:
         try:
-            df_chunk = pd.read_pickle(file)
-            all_results_df = pd.concat([all_results_df, df_chunk])
-            os.remove(file)  # remove the temporary file
+            chunks.append(pd.read_pickle(file))
         except Exception as e:
             logger.error(f"Error reading temporary file {file}: {e}")
+        finally:
+            try:
+                os.remove(file)  # remove the temporary file
+            except OSError:
+                pass
+    # single concat instead of an O(n^2) accumulate-in-loop
+    all_results_df = pd.concat(chunks, ignore_index=True) if chunks else pd.DataFrame()
+    del chunks
+    _release_memory()
 
     # Remove the temporary directory if it is empty
-    if not os.listdir(temp_dir):
+    if os.path.exists(temp_dir) and not os.listdir(temp_dir):
         os.rmdir(temp_dir)
 
     logger.info("Processing of all mzML files completed.")
     return all_results_df
 
 
+def _mod_tol(mod, mass_tolerance):
+    # the unmodified (zero) shift is allowed a wider window because
+    # systematic calibration offsets affect all PSMs alike
+    return 0.05 if mod == 0 else mass_tolerance
+
+
+def collect_mod_scores(file, modmass, mass_tolerance, decoy_regex=r'DECOY_'):
+    """
+    Pass 1 of the pooled FDR scheme: read one pepXML file and return only the
+    (expect, is_decoy) vectors per modification bin.
+
+    Full PSM tables never leave the worker: the memory footprint is
+    ~16 bytes per PSM, so experiment-wide FDR estimation works without
+    concatenating huge per-file DataFrames.
+    """
+    try:
+        ftf = pepxml.DataFrame(file)
+    except Exception as e:
+        return file, None, f"Error reading {os.path.basename(file)} in FDR pass 1: {e}"
+    is_decoy = ftf['protein'].astype(str).str.contains(decoy_regex, case=False, na=False).to_numpy(dtype=bool)
+    expect = pd.to_numeric(ftf['expect'], errors='coerce').to_numpy(dtype=float)
+    massdiff = pd.to_numeric(ftf['massdiff'], errors='coerce').to_numpy(dtype=float)
+    per_mod = {}
+    for mod in modmass:
+        m = np.abs(massdiff - mod) <= _mod_tol(mod, mass_tolerance)
+        if m.any():
+            per_mod[float(mod)] = (expect[m], is_decoy[m])
+    del ftf
+    gc.collect()
+    return file, per_mod, None
+
+
+def _fdr_score_threshold(scores, is_decoy, fdr, correction=1.0):
+    """
+    Pooled target-decoy q-values over expect scores (lower = better) with the
+    "+1" pseudo-decoy correction (Levitsky et al., J. Proteome Res. 2017):
+
+        FDR(t) = (D(t) + 1) / T(t);   q(t) = min over thresholds >= t of FDR(t)
+
+    Returns the largest expect score whose q-value does not exceed `fdr`,
+    or None when the curve cannot resolve the requested level (too few decoys).
+    """
+    scores = np.asarray(scores, dtype=float)
+    is_decoy = np.asarray(is_decoy, dtype=bool)
+    ok = ~np.isnan(scores)
+    scores, is_decoy = scores[ok], is_decoy[ok]
+    if scores.size == 0:
+        return None
+    order = np.argsort(scores, kind='mergesort')  # ascending: lower expect is better
+    s, d = scores[order], is_decoy[order]
+    T = np.cumsum(~d)
+    D = np.cumsum(d)
+    fdr_est = (D + correction) / np.maximum(T, 1)
+    q = np.minimum.accumulate(fdr_est[::-1])[::-1]
+    good = q <= fdr
+    if not good.any():
+        return None
+    return float(s[good][-1])
+
+
+def build_mod_thresholds(per_mod_scores, fdr_threshold, min_hits_for_fdr_calc,
+                         default_hyperscore_threshold, default_expect_threshold,
+                         correction=1.0):
+    """
+    Choose the filtering rule for every modification bin from pooled scores.
+
+    - abundant bins (>= min_hits_for_fdr_calc PSM, >= 1 decoy) get their own
+      pooled q-value curve ('pooled_own_curve');
+    - rare bins inherit the global (all-bin) expect threshold, i.e. the
+      transferred subgroup FDR of Fu & Qian (Mol. Cell. Proteomics 2014)
+      ('transferred_global');
+    - if the global curve has no usable decoys at all, FDR is not estimable
+      and the default score thresholds are applied ('score_default').
+
+    Note: a PSM whose massdiff falls within tolerance of several bins is
+    counted in each of them; for well-separated mass shifts this overlap is
+    negligible and does not distort the curves.
+    """
+    all_scores, all_decoy = [], []
+    for s, d in per_mod_scores.values():
+        if s.size:
+            all_scores.append(s)
+            all_decoy.append(d)
+    global_thr = None
+    if all_scores:
+        global_thr = _fdr_score_threshold(np.concatenate(all_scores),
+                                          np.concatenate(all_decoy),
+                                          fdr_threshold, correction)
+    thresholds = {}
+    for mod, (s, d) in per_mod_scores.items():
+        ok = ~np.isnan(s)
+        s, d = s[ok], d[ok]
+        n_targets = int((~d).sum())
+        n_decoys = int(d.sum())
+        entry = None
+        if s.size >= min_hits_for_fdr_calc and n_decoys >= 1:
+            thr = _fdr_score_threshold(s, d, fdr_threshold, correction)
+            if thr is not None:
+                entry = {'method': 'pooled_own_curve', 'expect_threshold': thr}
+        if entry is None and global_thr is not None:
+            entry = {'method': 'transferred_global', 'expect_threshold': global_thr}
+        if entry is None:
+            entry = {'method': 'score_default',
+                     'expect_threshold': default_expect_threshold,
+                     'hyperscore_threshold': default_hyperscore_threshold}
+        entry.setdefault('hyperscore_threshold', default_hyperscore_threshold)
+        entry['n_targets'] = n_targets
+        entry['n_decoys'] = n_decoys
+        thresholds[mod] = entry
+    return thresholds
+
+
+# Worker-global context for the pepXML pass-2 pool. The large catalogue
+# structures (spectra_map, the peptide list, thresholds) are injected ONCE
+# per worker process via the pool initializer instead of being pickled with
+# every per-file task; with the fork start method they are inherited
+# copy-on-write and never serialized at all.
+_PEPXML_CTX: dict = {}
+
+
+def _init_pepxml_worker(modmass, spectra_map, peptide, mass_tolerance,
+                        fdr_threshold, sorting_pepxml, min_hits_for_fdr_calc,
+                        default_hyperscore_threshold, default_expect_threshold,
+                        mod_thresholds, decoy_regex):
+    global _PEPXML_CTX
+    _PEPXML_CTX = {
+        'modmass': modmass,
+        'spectra_map': spectra_map,
+        'peptide': frozenset(peptide),   # O(1) membership test in isin()
+        'mass_tolerance': mass_tolerance,
+        'fdr_threshold': fdr_threshold,
+        'sorting_pepxml': sorting_pepxml,
+        'min_hits_for_fdr_calc': min_hits_for_fdr_calc,
+        'default_hyperscore_threshold': default_hyperscore_threshold,
+        'default_expect_threshold': default_expect_threshold,
+        'mod_thresholds': mod_thresholds,
+        'decoy_regex': decoy_regex,
+    }
+
+
+def _process_single_pepxml_entry(file):
+    """Pool entry point: pulls the shared context from worker globals, so a
+    task carries only the file path across the process boundary."""
+    if not _PEPXML_CTX:
+        raise RuntimeError("pepXML worker context is not initialized")
+    ctx = _PEPXML_CTX
+    return process_single_pepxml(
+        file, ctx['modmass'], ctx['spectra_map'], ctx['peptide'],
+        ctx['mass_tolerance'], ctx['fdr_threshold'], ctx['sorting_pepxml'],
+        ctx['min_hits_for_fdr_calc'], ctx['default_hyperscore_threshold'],
+        ctx['default_expect_threshold'], ctx['mod_thresholds'],
+        ctx['decoy_regex'])
+
+
 def process_single_pepxml(file, modmass, spectra_map, peptide, mass_tolerance, fdr_threshold, sorting_pepxml,
-                          min_hits_for_fdr_calc, default_hyperscore_threshold, default_expect_threshold):
+                          min_hits_for_fdr_calc, default_hyperscore_threshold, default_expect_threshold,
+                          mod_thresholds=None, decoy_regex=r'DECOY_'):
     error_message = None
     catal_df = pd.DataFrame()
     df_mods_unique_filter = pd.DataFrame()
     try:
         ftf = pepxml.DataFrame(file)
-        ftf['is_decoy'] = ftf['protein'].astype(str).str.contains('DECOY_', case=False, na=False)
+        ftf['is_decoy'] = ftf['protein'].astype(str).str.contains(decoy_regex, case=False, na=False)
 
         # updating catalogue dataframe (add protein name);
         # files without catalogue spectra (or outside spectra_map) keep an
         # empty catal_df instead of failing with an unbound variable
-        if file in spectra_map.keys():
-            catal_df = ftf[ftf['start_scan'].isin(list(spectra_map[file]))]
+        if file in spectra_map:
+            catal_df = ftf[ftf['start_scan'].isin(spectra_map[file])]
 
         # search different mass shifts
-        df_mods_unique = ftf[ftf['peptide'].isin(list(peptide))]
+        df_mods_unique = ftf[ftf['peptide'].isin(peptide)]
         if not df_mods_unique.empty:
             try:
                 df_mods_unique_filter = pepxml.filter_df(df_mods_unique, fdr=fdr_threshold)
@@ -372,63 +591,51 @@ def process_single_pepxml(file, modmass, spectra_map, peptide, mass_tolerance, f
                 logger.warning(f"FDR filtering of unique-modification PSMs failed "
                                f"in {os.path.basename(file)}: {e}")
 
-        def _tol(mod):
-            # the unmodified (zero) shift is allowed a wider window because
-            # systematic calibration offsets affect all PSMs alike
-            return 0.05 if mod == 0 else mass_tolerance
-
         mask = np.zeros(len(ftf), dtype=bool)
         for mod in modmass:
-            mask |= (np.abs(ftf['massdiff'] - mod) <= _tol(mod))
+            mask |= (np.abs(ftf['massdiff'] - mod) <= _mod_tol(mod, mass_tolerance))
         filtered_ftf = ftf[mask]
 
         dfs = []
         for mod in modmass:
-            mod_mask = (np.abs(filtered_ftf['massdiff'] - mod) <= _tol(mod))
+            mod_mask = (np.abs(filtered_ftf['massdiff'] - mod) <= _mod_tol(mod, mass_tolerance))
             current_mod_df = filtered_ftf[mod_mask].copy()
 
             if current_mod_df.empty:
                 continue
-            
-            # Existing column 'is decoy'
-            if 'is_decoy' not in current_mod_df.columns:
-                logger.warning(f"File {os.path.basename(file)} for modification {mod}: 'is_decoy' column not found. Applying score-based filtering.")
-                df1 = current_mod_df[(current_mod_df['hyperscore'] >= default_hyperscore_threshold) &
-                                     (current_mod_df['expect'] <= default_expect_threshold)]
-            else:
-                num_targets = current_mod_df[current_mod_df['is_decoy'] == False].shape[0]
-                num_decoys = current_mod_df[current_mod_df['is_decoy'] == True].shape[0]
 
-                # With no decoys the per-mod FDR is undefined; fall back to
-                # the default score thresholds (min_hits_for_fdr_calc is kept
-                # for API compatibility with the catalogue-based caller).
-                if num_decoys == 0:
-                    logger.warning(f"File {os.path.basename(file)} for modification {mod}: Insufficient targets ({num_targets}) or decoys ({num_decoys}) for reliable FDR calculation. Applying score-based filtering.")
-                    df1 = current_mod_df[(current_mod_df['hyperscore'] >= default_hyperscore_threshold) &
-                                         (current_mod_df['expect'] <= default_expect_threshold)]
-                else:
-                    try:
-                        df1 = pepxml.filter_df(current_mod_df, fdr=fdr_threshold)
-                    except ZeroDivisionError:
-                        error_message = f"ZeroDivisionError during FDR filtering in file: {os.path.basename(file)}, mod: {mod}. Applying score-based filtering."
-                        logger.error(error_message)
-                        df1 = current_mod_df[(current_mod_df['hyperscore'] >= default_hyperscore_threshold) &
-                                             (current_mod_df['expect'] <= default_expect_threshold)]
-                    except Exception as e:
-                        error_message = f"Unexpected error during FDR filtering in file {os.path.basename(file)}: {e}. Applying score-based filtering."
-                        logger.error(error_message)
-                        df1 = current_mod_df[(current_mod_df['hyperscore'] >= default_hyperscore_threshold) &
-                                             (current_mod_df['expect'] <= default_expect_threshold)]
-            
+            # FDR filtering uses the experiment-wide thresholds decided in
+            # pass 1 (pooled own curve for abundant mods, transferred global
+            # threshold for rare ones); only when FDR was not estimable at
+            # all do we fall back to the default score thresholds.
+            info = (mod_thresholds or {}).get(float(mod))
+            if info is None:
+                info = {'method': 'score_default'}
+            if info['method'] == 'score_default':
+                df1 = current_mod_df[(current_mod_df['hyperscore'] >= default_hyperscore_threshold) &
+                                     (current_mod_df['expect'] <= default_expect_threshold) &
+                                     (~current_mod_df['is_decoy'])]
+            else:
+                df1 = current_mod_df[(current_mod_df['expect'] <= info['expect_threshold']) &
+                                     (~current_mod_df['is_decoy'])]
+
             if df1.empty:
                 continue
             
             if not df1.empty:
                 df1['file_mass'] = mod
                 dfs.append(df1)
-        
+
+        # free the full per-file pepXML table before returning: everything
+        # returned is a filtered copy, the raw table must not linger in the
+        # long-lived worker's RSS while it processes the next files
+        del ftf, filtered_ftf
+        gc.collect()
+
         if dfs:
-            return pd.concat(dfs), error_message, catal_df, df_mods_unique_filter
+            out = pd.concat(dfs, ignore_index=True)
+            del dfs
+            return out, error_message, catal_df, df_mods_unique_filter
         else:
             return None, error_message, catal_df, df_mods_unique_filter
 
@@ -438,10 +645,11 @@ def process_single_pepxml(file, modmass, spectra_map, peptide, mass_tolerance, f
 
     
 def process_pepxml_files(cataloque, pepxml_dir, mass_tolerance=0.012, fdr_threshold=0.05, sorting_pepxml=True, n_processes=1,
-                         min_hits_for_fdr_calc=20, default_hyperscore_threshold=20.0, default_expect_threshold=0.05):
+                         min_hits_for_fdr_calc=20, default_hyperscore_threshold=20.0, default_expect_threshold=0.05,
+                         decoy_regex=r'DECOY_'):
     if cataloque.empty:
         logger.warning("Input DataFrame is empty. Skipping pepXML processing.")
-        return pd.DataFrame()
+        return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
     
     spectra_map = {}
     modmass = cataloque['file_mass'].unique()
@@ -462,54 +670,114 @@ def process_pepxml_files(cataloque, pepxml_dir, mass_tolerance=0.012, fdr_thresh
 
     if not xml_files:
         logger.warning(f"No pepXML files found in directory: {pepxml_dir}")
-        return pd.DataFrame()
+        return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
     logger.info(f"Total {len(xml_files)} pepxml files found.")
-    
-    n_proc = n_processes
-    results = []
-    results_catal = pd.DataFrame()
-    results_unique_mods = pd.DataFrame()
-    executor = ProcessPoolExecutor(max_workers=n_proc)
-    try:
+
+    # ---- Pass 1: pooled (score, is_decoy) vectors per modification bin ----
+    # Only ~16 bytes per PSM are kept, so experiment-wide FDR estimation does
+    # not require holding the huge pepXML tables in memory.
+    logger.info("Pass 1/2: collecting pooled scores for experiment-wide FDR estimation...")
+    pooled_lists = {}
+    with ProcessPoolExecutor(max_workers=n_processes) as executor:
         futures = {
-            executor.submit(process_single_pepxml, file, modmass, spectra_map, peptide,
-                            mass_tolerance, fdr_threshold, sorting_pepxml,
-                            min_hits_for_fdr_calc, default_hyperscore_threshold, default_expect_threshold): file
+            executor.submit(collect_mod_scores, file, modmass, mass_tolerance,
+                            decoy_regex): file
             for file in xml_files
         }
+        for future in tqdm(as_completed(futures), total=len(futures), desc="Collecting scores (pass 1)"):
+            # pop the future: while it sits in the dict it pins its result
+            file = futures.pop(future)
+            try:
+                _, per_mod, error = future.result()
+            except Exception as e:
+                logger.error(f"Score collection failed for file {file}: {e}")
+                continue
+            if error:
+                logger.error(error)
+                continue
+            for mod, (s, d) in per_mod.items():
+                pooled_lists.setdefault(mod, ([], []))
+                pooled_lists[mod][0].append(s)
+                pooled_lists[mod][1].append(d)
+            del per_mod
+
+    pooled_scores = {mod: (np.concatenate(sl), np.concatenate(dl))
+                     for mod, (sl, dl) in pooled_lists.items()}
+    del pooled_lists
+
+    mod_thresholds = build_mod_thresholds(pooled_scores, fdr_threshold, min_hits_for_fdr_calc,
+                                          default_hyperscore_threshold, default_expect_threshold)
+    del pooled_scores
+    logger.info("Per-modification FDR decisions (pooled across all files):")
+    for mod in sorted(mod_thresholds):
+        info = mod_thresholds[mod]
+        logger.info(f"  mass shift {mod:+.4f}: method={info['method']}, "
+                    f"targets={info['n_targets']}, decoys={info['n_decoys']}, "
+                    f"expect_threshold={info['expect_threshold']:.4g}")
+
+    # ---- Pass 2: per-file filtering with the pooled thresholds ----
+    # The shared structures (spectra_map, peptide list, thresholds) are passed
+    # to the pool via the initializer — once per worker instead of once per
+    # file. Accumulate per-file results in lists and concat ONCE at the end:
+    # the previous concat-in-loop rewrote the growing table for every file
+    # (O(n^2) memory traffic and a second full copy alive at all times).
+    n_proc = max(1, min(n_processes or 1, len(xml_files)))
+    parts, catal_parts, unique_parts = [], [], []
+    with ProcessPoolExecutor(max_workers=n_proc,
+                             initializer=_init_pepxml_worker,
+                             initargs=(modmass, spectra_map, peptide,
+                                       mass_tolerance, fdr_threshold,
+                                       sorting_pepxml, min_hits_for_fdr_calc,
+                                       default_hyperscore_threshold,
+                                       default_expect_threshold,
+                                       mod_thresholds, decoy_regex)) as executor:
+        futures = {executor.submit(_process_single_pepxml_entry, file): file
+                   for file in xml_files}
         for future in tqdm(as_completed(futures), total=len(futures), desc="Processing pepXML files"):
-            file = futures[future]
+            # pop the future so its (large) result is released right after use
+            file = futures.pop(future)
             try:
                 df, error, catal_df, df_mods_unique = future.result()
                 if error:
                     logger.error(f"Error from child process for file {file}: {error}")
                 if df is not None and not df.empty:
-                    results.append(df)
+                    parts.append(df)
                 if catal_df is not None and not catal_df.empty:
-                    results_catal = pd.concat([catal_df,results_catal], ignore_index=True)
+                    catal_parts.append(catal_df)
                 if df_mods_unique is not None and not df_mods_unique.empty:
-                    results_unique_mods = pd.concat([df_mods_unique,results_unique_mods], ignore_index=True)
+                    unique_parts.append(df_mods_unique)
             except Exception as e:
                 logger.error(f"An unexpected error occurred for file {file}: {e}")
-    finally:
-        executor.shutdown(wait=True, cancel_futures=True)
-                
-    if not results:
-        logger.warning("No matching records found after processing all files.")
-        return pd.DataFrame()
 
-    df = pd.concat(results, ignore_index=True)
+    if not parts:
+        logger.warning("No matching records found after processing all files.")
+        return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
+
+    df = pd.concat(parts, ignore_index=True)
+    results_catal = (pd.concat(catal_parts, ignore_index=True)
+                     if catal_parts else
+                     pd.DataFrame(columns=['spectrum', 'retention_time_sec',
+                                           'massdiff', 'protein']))
+    results_unique_mods = (pd.concat(unique_parts, ignore_index=True)
+                           if unique_parts else pd.DataFrame())
+    del parts, catal_parts, unique_parts
+    _release_memory()
+
     df['index spectrum'] = df['spectrum'].str.split('.').str[1].astype(int)
     df['file_name'] = df['spectrum'].str.split('.').str[0]
-    
-    cataloque_pos = cataloque.merge(results_catal[['spectrum','retention_time_sec','massdiff','protein']], how='inner', on='spectrum')
+
+    # keep only columns the pepXML actually carried (retention_time_sec is
+    # optional in the format)
+    cat_cols = ['spectrum'] + [c for c in ['retention_time_sec', 'massdiff', 'protein']
+                               if c in results_catal.columns]
+    cataloque_pos = cataloque.merge(results_catal[cat_cols], how='inner', on='spectrum')
 
     return df, cataloque_pos, results_unique_mods
 
-def spectra_merge(cataloque, all_psms_df, unimod):
+def spectra_merge(cataloque, all_psms_df, unimod, max_ref_psms_per_protein_file=25):
     
-    psms_without_zero = all_psms_df[all_psms_df['file_mass'] != 0]
-    psms_zero = all_psms_df[all_psms_df['file_mass'] == 0]
+    psms_without_zero = all_psms_df[all_psms_df['file_mass'] != 0].copy()
+    psms_zero = all_psms_df[all_psms_df['file_mass'] == 0].copy()
     del all_psms_df
     columns = ['Modification','id_prot','modified_peptide_x','position_in_protein',
                'peptide_x','peptide_y','spectrum_x','spectrum_y',
@@ -539,26 +807,74 @@ def spectra_merge(cataloque, all_psms_df, unimod):
     filtered['index spectrum'] = filtered['index spectrum'].astype('int32')
     psms_zero = psms_zero.drop_duplicates(subset='spectrum')
     logger.debug("spectra_merge: position filtering done")
-    psms_zero_filtered = psms_zero.merge(filtered[['Modification','id_prot','peptide_y','position_in_protein',
-                                                   'spectrum_x','peptide_x','modified_peptide_x','charge']].drop_duplicates(), 
-                                         left_on = ['peptide','id_prot','charge'], 
-                                         right_on = ['peptide_y','id_prot','charge'],
-                                         how = 'inner'
-                                        )
-    del psms_zero_filtered['peptide']
+
+    # ---- reference PSMs for the protein-abundance correction ----
+    # The reference is the UNMODIFIED PORTION of each modified protein: all
+    # zero-shift PSMs of proteins carrying an analysed modification, EXCLUDING
+    # peptides that span a modified site (those peptides scale with
+    # (1 - occupancy) and would contaminate the protein estimate).
+    # Restricting the reference to the unmodified "twins" of modified peptides
+    # (the previous behaviour) makes the protein estimate a single-peptide one
+    # and drops highly occupied sites; the all-peptides reference follows the
+    # MSstatsPTM protein adjustment (Kohler et al., MCP 2023).
+    # To bound memory/time, at most max_ref_psms_per_protein_file best-scoring
+    # PSMs per (protein, raw file) are kept.
+    ref = psms_zero[psms_zero['id_prot'].isin(filtered['id_prot'].unique())].copy()
     del psms_zero
-    logger.debug("spectra_merge: reference (zero-shift) PSMs matched")
-    psms_zero_filtered.rename(columns = {'spectrum':'spectrum_y','modified_peptide':'modified_peptide_y',
-                                        'sequence':'sequence_y'}, inplace = True)
-    psms_zero_filtered['Modification'] = 'reference'
+
+    if not ref.empty:
+        site_map = {p: np.sort(g['position_in_protein'].unique())
+                    for p, g in filtered.groupby('id_prot')}
+        ref = ref.reset_index(drop=True)
+        grp_idx = ref.groupby('id_prot', sort=False).indices
+        starts_all = ref['peptide_start'].to_numpy()
+        ends_all = ref['peptide_end'].to_numpy()
+        keep = np.ones(len(ref), dtype=bool)
+        # a reference peptide is excluded iff start <= site <= end for some
+        # analysed site of its protein (bisection on sorted site positions)
+        for prot, idx in grp_idx.items():
+            pos = site_map.get(prot)
+            if pos is None or len(pos) == 0:
+                continue
+            st = starts_all[idx]
+            en = ends_all[idx]
+            j = np.searchsorted(pos, st)  # first site >= peptide start
+            valid = j < len(pos)
+            spans = np.zeros(len(idx), dtype=bool)
+            spans[valid] = pos[j[valid]] <= en[valid]
+            keep[idx[spans]] = False
+        logger.debug(f"spectra_merge: excluded {int((~keep).sum())} site-spanning reference PSMs")
+        ref = ref[keep]
+
+    if max_ref_psms_per_protein_file and not ref.empty and 'expect' in ref.columns:
+        ref = (ref.sort_values('expect')
+                  .groupby(['id_prot', 'file_name'], sort=False, group_keys=False)
+                  .head(max_ref_psms_per_protein_file))
+
+    # protein-level reference rows: site-level fields get neutral values
+    # (position 0 never matches a real 1-based site downstream)
+    psms_zero_filtered = pd.DataFrame({
+        'Modification': 'reference',
+        'id_prot': ref['id_prot'],
+        'modified_peptide_x': ref['peptide'],
+        'position_in_protein': np.int32(0),
+        'peptide_x': ref['peptide'],
+        'peptide_y': ref['peptide'],
+        'spectrum_x': ref['spectrum'],
+        'spectrum_y': ref['spectrum'],
+        'file_name': ref['file_name'],
+        'charge': ref['charge'],
+        'sequence_y': ref['sequence'] if 'sequence' in ref.columns else ref['peptide'],
+        'index spectrum': ref['index spectrum'],
+    })
+    logger.debug("spectra_merge: reference (zero-shift) PSMs collected")
+
     psms_zero_filtered['charge'] = psms_zero_filtered['charge'].astype('int8')
     psms_zero_filtered['index spectrum'] = psms_zero_filtered['index spectrum'].astype('int32')
     psms_zero_filtered['position_in_protein'] = psms_zero_filtered['position_in_protein'].astype('int32')
     psms_zero_filtered['id_prot'] = psms_zero_filtered['id_prot'].astype('category')
     psms_zero_filtered['Modification'] = psms_zero_filtered['Modification'].astype('category')
-    
-    #psms_zero_filtered = psms_zero_filtered.drop_duplicates(subset=['Modification','id_prot','position_in_protein',
-                                                                    #'peptide_y','spectrum_y','peptide_x','spectrum_x'])
+
     return filtered, psms_zero_filtered[columns].drop_duplicates()
 
 
@@ -756,32 +1072,36 @@ def tags_annotation(cataloque: pd.DataFrame, type_tmt: str, output, n_proc: int 
     if cataloque.empty:
         logger.warning("Input DataFrame is empty. Skipping TMT annotation.")
         return cataloque
-        
-    temp_dir=os.path.join(output, 'temp_tmt_results')
-    os.makedirs(temp_dir, exist_ok=True)
-    
-    chunk_size = max(1, len(cataloque) // (n_proc or cpu_count()))
-    chunks = [cataloque.iloc[i:i + chunk_size].copy() for i in range(0, len(cataloque), chunk_size)]
-    
-    executor = ProcessPoolExecutor(max_workers=n_proc)
-    results_files = []
-    
-    try:
-        futures = []
-        for i, chunk in enumerate(chunks):
-            temp_file_path = os.path.join(temp_dir, f"chunk_{i}.pkl")
-            futures.append(executor.submit(annotate_tmt_chunk, chunk, type_tmt, temp_file_path))
 
-        for future in as_completed(futures):
-            try:
-                temp_file_path = future.result()
-                if temp_file_path:
-                    results_files.append(temp_file_path)
-            except Exception as e:
-                logger.error(f"An error occurred in a worker process: {e}")
-                
-    finally:
-        executor.shutdown(wait=True, cancel_futures=True)
+    temp_dir = os.path.join(output, 'temp_tmt_results')
+    os.makedirs(temp_dir, exist_ok=True)
+
+    n_workers = max(1, n_proc or cpu_count())
+    chunk_size = max(1, -(-len(cataloque) // n_workers))   # ceil
+    n_chunks = -(-len(cataloque) // chunk_size)
+
+    # Chunks are sliced lazily at submission time and the in-flight window is
+    # bounded: the previous implementation materialized .copy() of EVERY chunk
+    # up front (a full second copy of the catalogue) and then kept all of them
+    # alive as pending work-item arguments until the last task started.
+    def _calls():
+        for i in range(n_chunks):
+            chunk = cataloque.iloc[i * chunk_size:(i + 1) * chunk_size]
+            temp_file_path = os.path.join(temp_dir, f"chunk_{i}.pkl")
+            yield i, annotate_tmt_chunk, (chunk, type_tmt, temp_file_path)
+
+    results_files = []
+    with ProcessPoolExecutor(max_workers=n_workers) as executor:
+        with tqdm(total=n_chunks, desc="TMT annotation chunks") as pbar:
+            for i, future in _bounded_completed(executor, _calls(),
+                                                max_inflight=2 * n_workers):
+                try:
+                    temp_file_path = future.result()
+                    if temp_file_path:
+                        results_files.append(temp_file_path)
+                except Exception as e:
+                    logger.error(f"An error occurred in a worker process: {e}")
+                pbar.update(1)
 
     # Combine results from the temporary files
     if not results_files:
@@ -789,19 +1109,26 @@ def tags_annotation(cataloque: pd.DataFrame, type_tmt: str, output, n_proc: int 
         return pd.DataFrame()
 
     logger.info("Combining results from temporary files...")
-    all_results_df = pd.DataFrame()
+    chunks = []
     for file in results_files:
         try:
-            df_chunk = pd.read_pickle(file)
-            all_results_df = pd.concat([all_results_df, df_chunk])
-            os.remove(file)  # remove the temporary file
+            chunks.append(pd.read_pickle(file))
         except Exception as e:
             logger.error(f"Error reading temporary file {file}: {e}")
+        finally:
+            try:
+                os.remove(file)  # remove the temporary file
+            except OSError:
+                pass
+    # single concat instead of an O(n^2) accumulate-in-loop
+    all_results_df = pd.concat(chunks, ignore_index=True) if chunks else pd.DataFrame()
+    del chunks
+    _release_memory()
 
     # Remove the temporary directory if it is empty
     if os.path.exists(temp_dir) and not os.listdir(temp_dir):
         os.rmdir(temp_dir)
-        
+
     logger.info('TMT annotation completed.')
     return all_results_df
 
@@ -822,34 +1149,41 @@ def samples_annotation(full_df: pd.DataFrame, group_df_link: str) -> pd.DataFram
             logger.error(f"Error reading grouping file {group_df_link}: {e}")
             return full_df.copy()
         
+    # Dynamic set of experimental-group columns: TMT_group1, TMT_group2, ...
+    # (works for 2, 3 or more groups; column names are kept unchanged).
     group_cols = sorted(
         [c for c in group_df.columns if re.fullmatch(r"TMT_group\d+", str(c))],
         key=lambda c: int(re.search(r"\d+", str(c)).group())
     )
-
     if not group_cols:
         logger.error(f"Grouping file {group_df_link} has no TMT_groupN columns.")
         return full_df.copy()
     parse_cols = group_cols + (["mix_channels"] if "mix_channels" in group_df.columns else [])
 
+    # Drop stale annotation columns carried over from a previous run (e.g.
+    # a cached annotated_df.pickle written when the grouping file had other
+    # groups). Otherwise the merge below renames them to TMT_group1_x/_y,
+    # the fresh annotation is lost and every later lookup of the plain
+    # column names fails with KeyError.
+    stale = [c for c in full_df.columns
+             if re.fullmatch(r"TMT_group\d+", str(c)) or str(c) == "mix_channels"]
+    if stale:
+        logger.info(f"Replacing stale sample-annotation columns from a "
+                    f"previous run: {stale}")
+        full_df = full_df.drop(columns=stale)
+
     full_df = full_df.drop_duplicates(subset=['id_prot','position_in_protein','modified_peptide_x','Modification','spectrum_y'])
     full_df['batch'] = full_df['file_name'].str.split('_').str[1].str[1:]
     full_df['batch'] = full_df['batch'].astype('int')
     group_df['batch'] = group_df['batch'].astype('int')
-    
-    if 'TMT_group1'in full_df.columns.tolist():
-        del full_df['TMT_group1']
-        
-    if 'TMT_group2'in full_df.columns.tolist():
-        del full_df['TMT_group2']
-        
-    if 'TMT_group3'in full_df.columns.tolist():
-        del full_df['TMT_group3']
-        
-    if 'mix_channels'in full_df.columns.tolist():
-        del full_df['mix_channels']
-        
     full_df_group = full_df.merge(group_df, how='left', on=['file_name','batch'])
+
+    missing_cols = [c for c in group_cols if c not in full_df_group.columns]
+    if missing_cols:
+        logger.error(f"Sample annotation failed: columns {missing_cols} are "
+                     f"missing after merging the grouping file.")
+        return full_df.copy()
+
     missing_annotations_count = len(set(full_df_group['file_name'][full_df_group[group_cols[0]].isna()]))
     if missing_annotations_count > 0:
         logger.warning(f"There are no annotations for {missing_annotations_count} files.")
@@ -911,11 +1245,7 @@ def _raw_intensity_columns(df: pd.DataFrame, intensity_prefix: str, norm_suffix:
     return cols
 
 
-def _map_to_raw_intensity(
-    tokens: Sequence[str],
-    intensity_cols: Sequence[str],
-    intensity_prefix: str
-) -> List[str]:
+def _map_to_raw_intensity(tokens: Sequence[str], intensity_cols: Sequence[str], intensity_prefix: str) -> List[str]:
     available = set(intensity_cols)
     mapped = []
     for tok in tokens:
@@ -989,23 +1319,6 @@ def tmt_normalization(df: pd.DataFrame,
     del duplicate_spectrum  # kept only for API compatibility; no merge is used
 
     out = df.copy()
-    if intensity_prefix=='tmt_':
-        _SAGE_TMT_MAP = {
-            "tmt_1":  "126",
-            "tmt_2":  "127N",
-            "tmt_3":  "127C",
-            "tmt_4":  "128N",
-            "tmt_5":  "128C",
-            "tmt_6":  "129N",
-            "tmt_7":  "129C",
-            "tmt_8":  "130N",
-            "tmt_9":  "130C",
-            "tmt_10": "131",
-            "tmt_11": "131C",
-        }
-        rename_map = {k: f"tmt_{v}" for k, v in _SAGE_TMT_MAP.items()}
-        out = out.rename(columns={k: v for k, v in rename_map.items() if k in out.columns})
-        
     intensity_cols = _raw_intensity_columns(out, intensity_prefix, return_suffix)
     norm_cols = [f"{c}{return_suffix}" for c in intensity_cols]
     for c in norm_cols:
@@ -1031,7 +1344,7 @@ def tmt_normalization(df: pd.DataFrame,
         X_log = np.log2(X.loc[work_idx, intensity_cols])
 
     batches = _batch_series(out.loc[work_idx])
-    batch_levels = list(pd.unique(batches))        
+    batch_levels = list(pd.unique(batches))
 
     # GIS channels per batch, using the first non-empty annotation in the batch.
     batch_gis = {}
@@ -1178,3 +1491,116 @@ def fasta_concat(df,fasta_file):
     except Exception as e:
         logger.warning(f"Columns weren't deleted or renamed: {e}")
     return df
+
+
+def load_catalogue_sites(cataloque_csv_path: str,
+                         exclude_modifications: Sequence[str] = (),
+                         modification_aliases: str = '',
+                         fasta_file: str = None) -> pd.DataFrame:
+    """Load the identification catalogue (cataloque.csv) as a unique-site table.
+
+    The catalogue is the complete identification set (all modified peptides
+    found by AA_stat and confirmed in pepXML); downstream tables
+    (psm_filtered.pickle, annotated_df.pickle, normalization_df.pickle) are
+    progressively filtered subsets of it. Summaries and database annotation
+    are therefore based on the catalogue so that NO identified modification
+    is silently dropped from the analysis.
+
+    `exclude_modifications` (plain substring match) and
+    `modification_aliases` (comma-separated "regex=replacement" pairs) are
+    applied exactly as in the statistics input, so the catalogue and the
+    quantified table share the same modification vocabulary. `fasta_file`
+    (optional) provides the protein sequences used to linkage-type glycan
+    labels that carry no residue suffix ('Hex' at an N position ->
+    N-Glycosylation), exactly as in the statistics input.
+
+    Returns one row per unique (id_prot, position_in_protein,
+    modified_peptide_x, Modification, mod_AA) with non-reference
+    modifications only; 'Modification' is the TYPE-level label and 'mod_AA'
+    the labelled amino acid (NaN when the raw label had no '@AA' suffix).
+    Column names match the PSM tables (modified_peptide -> modified_peptide_x)
+    so the result can be passed directly to the DB-annotation functions.
+    An empty DataFrame is returned when the catalogue is missing/unreadable
+    or has no usable site columns (e.g. the Sage branch has no catalogue).
+    """
+    keys = ['id_prot', 'position_in_protein', 'modified_peptide_x']
+    empty = pd.DataFrame(columns=keys + ['Modification'])
+
+    if not cataloque_csv_path or not os.path.isfile(cataloque_csv_path):
+        return empty
+    try:
+        cat = pd.read_csv(cataloque_csv_path, low_memory=False)
+    except Exception as e:
+        logger.warning(f"Could not read the catalogue {cataloque_csv_path}: {e}")
+        return empty
+    if cat.empty or 'Modification' not in cat.columns:
+        return empty
+
+    # catalogue column names -> PSM-table names used downstream
+    if 'modified_peptide_x' not in cat.columns and 'modified_peptide' in cat.columns:
+        cat = cat.rename(columns={'modified_peptide': 'modified_peptide_x'})
+    missing = [c for c in keys if c not in cat.columns]
+    if missing:
+        logger.warning(f"Catalogue {cataloque_csv_path} lacks columns {missing}; "
+                       "catalogue-based summaries/annotation are skipped.")
+        return empty
+
+    cat = cat[cat['Modification'] != 'reference'].copy()
+    cat = cat.dropna(subset=['id_prot', 'position_in_protein',
+                             'modified_peptide_x', 'Modification'])
+
+    # same modification vocabulary as the statistics input
+    if modification_aliases:
+        for alias in re.split(r'\s*,\s*', modification_aliases):
+            if '=' in alias:
+                pattern, repl = alias.split('=', 1)
+                cat['Modification'] = cat['Modification'].astype(str).str.replace(
+                    pattern.strip(), repl.strip(), regex=True)
+    for ex_mod in exclude_modifications or ():
+        cat = cat[~cat['Modification'].str.contains(ex_mod, regex=False, na=False)]
+
+    # Type-level vocabulary: 'Modification' keeps only the modification
+    # type, the labelled amino acid moves to a separate 'mod_AA' column.
+    # Split only once — a label may carry several residues ('Hex@T@N').
+    _mod_split = cat['Modification'].astype('string').str.split('@', n=1)
+    cat['mod_AA'] = _mod_split.str[1]
+    cat['Modification'] = _mod_split.str[0]
+
+    # Reassign the modification types to normalized PTM classes — ALWAYS
+    # (independent of db_annotation), exactly as in the statistics input
+    # (_prepare_stats_df in main.py), so the funnel check and the DB
+    # annotation compare the same vocabulary. The mapping is residue-aware
+    # via 'mod_AA': glycan labels are linkage-typed ('Hex'@N ->
+    # N-Glycosylation, 'HexNAc'@S -> O-Glycosylation); labels WITHOUT a
+    # residue suffix are typed by the FASTA residue at the site position
+    # when fasta_file is given.
+    try:
+        from .ptm_annotation import (normalize_mod_types,
+                                     fill_glycan_residues_from_fasta)
+        from .sage_preprocessing import load_fasta_dict
+    except ImportError:  # standalone usage
+        from ptm_annotation import (normalize_mod_types,
+                                    fill_glycan_residues_from_fasta)
+        from sage_preprocessing import load_fasta_dict
+    if fasta_file:
+        try:
+            cat = fill_glycan_residues_from_fasta(cat, load_fasta_dict(fasta_file))
+        except Exception as e:
+            logger.warning(f"Could not type residue-less glycan labels from "
+                           f"the FASTA ({e}); they fall back to the generic "
+                           f"'Glycosylation' class.")
+    cat['Modification'] = normalize_mod_types(cat['Modification'],
+                                              cat['mod_AA']).astype('string')
+
+    cat['position_in_protein'] = pd.to_numeric(cat['position_in_protein'],
+                                               errors='coerce')
+    cat = cat.dropna(subset=['position_in_protein'])
+    cat['position_in_protein'] = cat['position_in_protein'].round().astype('int64')
+
+    sites = (cat[keys + ['Modification', 'mod_AA']]
+             .drop_duplicates()
+             .reset_index(drop=True))
+    logger.info(f"Catalogue: {len(sites)} unique modified sites, "
+                f"{sites['modified_peptide_x'].nunique()} unique modified peptides, "
+                f"{sites['Modification'].nunique()} modification types.")
+    return sites

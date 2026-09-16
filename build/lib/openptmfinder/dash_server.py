@@ -38,7 +38,7 @@ try:  # package import
     from .report import (load_stat_results, load_annotated, load_expression,
                          load_weights, load_permutations,
                          load_permutation_pvalues, load_spikein,
-                         load_db_annotation,
+                         load_db_annotation, load_cataloque,
                          load_fasta_dict, mod_color_map, single_protein_figure,
                          ptm_landscape_figures, heatmap_figure, qc_figures,
                          pvalue_histogram_figure, ma_figure,
@@ -49,7 +49,7 @@ except ImportError:  # standalone usage
     from report import (load_stat_results, load_annotated, load_expression,
                         load_weights, load_permutations,
                         load_permutation_pvalues, load_spikein,
-                        load_db_annotation,
+                        load_db_annotation, load_cataloque,
                         load_fasta_dict, mod_color_map, single_protein_figure,
                         ptm_landscape_figures, heatmap_figure, qc_figures,
                         pvalue_histogram_figure, ma_figure,
@@ -140,6 +140,7 @@ def create_app(output_dir: str, fasta_file: str = None):
 
     stats = load_stat_results(output_dir)
     annot = load_annotated(output_dir)
+    cataloque = load_cataloque(output_dir)
     expr = load_expression(output_dir)
     weights = load_weights(output_dir)
     perm = load_permutations(output_dir)
@@ -153,10 +154,15 @@ def create_app(output_dir: str, fasta_file: str = None):
             f"No final_stat_result_*.csv / stat_results.parquet in {output_dir}; "
             "run the statistics step first.")
 
+    # The modification summary (palette, cards, landscape) is counted over
+    # the full identification catalogue when it exists; the statistics
+    # tables only cover the quantified/tested subset.
+    ident = cataloque if (not cataloque.empty and "Modification" in cataloque.columns) else annot
+
     colors = mod_color_map(pd.concat([
         stats["modification"].dropna(),
-        annot["Modification"].dropna().astype(str).str.split("@").str[0]
-        if not annot.empty and "Modification" in annot.columns
+        ident["Modification"].dropna().astype(str).str.split("@").str[0]
+        if not ident.empty and "Modification" in ident.columns
         else pd.Series(dtype=str)]).unique())
 
     families = sorted(stats["mod_family"].dropna().unique())
@@ -173,18 +179,30 @@ def create_app(output_dir: str, fasta_file: str = None):
                         "{%scripts%}{%renderer%}</footer></body></html>")
 
     # ---- summary cards ----
+    n_mods = (ident.loc[ident["Modification"] != "reference", "Modification"]
+              .dropna().astype(str).str.split("@").str[0].nunique()
+              if not ident.empty and "Modification" in ident.columns
+              else stats["modification"].dropna().nunique())
     card_data = [("Proteins", stats["protein"].nunique()),
                  ("Tested sites", stats["site"].nunique()),
-                 ("Modification types", stats["modification"].dropna().nunique()),
+                 ("Modification types", n_mods),
                  ("Contrasts", stats["contrast"].nunique()),
                  ("Hits (adj.P<0.05, |logFC|≥1)",
                   int(((stats["adj.P.Val"] < 0.05) & (stats["logFC"].abs() >= 1)).sum()))]
+    if not cataloque.empty and {"id_prot", "position_in_protein",
+                                "Modification"} <= set(cataloque.columns):
+        n_ident = (cataloque.loc[cataloque["Modification"] != "reference"]
+                   .dropna(subset=["position_in_protein"])
+                   .drop_duplicates(subset=["id_prot", "position_in_protein",
+                                            "Modification"])
+                   .shape[0])
+        card_data.insert(2, ("Identified sites (catalogue)", n_ident))
     cards = [html.Div(style={**_S["card"], "background": CARD_COLORS[i % 5]}, children=[
         html.Div(str(v), style=_S["num"]), html.Div(k, style=_S["lbl"])])
         for i, (k, v) in enumerate(card_data)]
 
     # ---- overview figures ----
-    land_figs = ptm_landscape_figures(stats, annot, colors)
+    land_figs = ptm_landscape_figures(stats, annot, colors, cataloque=cataloque)
     hm = heatmap_figure(stats, expr)
 
     # ---- database annotation figures + SIGNOR network ----

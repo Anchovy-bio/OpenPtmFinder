@@ -8,6 +8,9 @@ Data layer
 parquet layer under `<output_dir>/report_data/`:
 
     annotated_df.parquet    — PSM-level annotation (from annotated_df.pickle)
+    cataloque.parquet       — full identification catalogue (from cataloque.csv);
+                              the master set of identified peptides/sites used
+                              for the modification summaries and DB coverage
     stat_results.parquet    — all final_stat_result_*.csv with a mod_family tag
     expr_corrected.parquet  — all expr_all_corrected_*.csv (site x sample)
 
@@ -125,7 +128,12 @@ def _load_stat_results_csv(output_dir: str) -> pd.DataFrame:
         if os.path.basename(path) == "final_stat_result_with_dbs.csv":
             continue
         df = pd.read_csv(path)
-        df["mod_family"] = _tag_from_path(path, "final_stat_result_")
+        family = _tag_from_path(path, "final_stat_result_")
+        # Sites tested WITHOUT protein adjustment form their own family and
+        # are never merged with protein-adjusted ones (different estimand).
+        if family.endswith("_not_protein_adjusted"):
+            family = family[:-len("_not_protein_adjusted")] + " (no protein adj.)"
+        df["mod_family"] = family
         frames.append(df)
     if not frames:
         return pd.DataFrame()
@@ -292,6 +300,31 @@ def load_annotated(output_dir: str) -> pd.DataFrame:
     return _load_annotated_pickle(output_dir)
 
 
+def _load_cataloque_csv(output_dir: str) -> pd.DataFrame:
+    path = os.path.join(output_dir, "cataloque.csv")
+    if not os.path.isfile(path):
+        return pd.DataFrame()
+    try:
+        return pd.read_csv(path, low_memory=False)
+    except Exception as e:
+        logger.warning(f"Could not read cataloque.csv: {e}")
+        return pd.DataFrame()
+
+
+def load_cataloque(output_dir: str) -> pd.DataFrame:
+    """Load the full identification catalogue (cataloque.csv): the complete
+    set of identified peptides/sites, of which annotated_df is a filtered
+    subset. Returns an empty DataFrame when no catalogue exists (e.g. the
+    Sage branch)."""
+    pq = os.path.join(output_dir, REPORT_DATA_DIR, "cataloque.parquet")
+    if os.path.isfile(pq):
+        try:
+            return pd.read_parquet(pq)
+        except Exception as e:
+            logger.warning(f"Could not read {pq} ({e}); falling back to CSV.")
+    return _load_cataloque_csv(output_dir)
+
+
 def load_fasta_dict(fasta_file: str) -> dict:
     seqs = {}
     if not fasta_file or not os.path.isfile(fasta_file):
@@ -386,6 +419,16 @@ def export_report_data(output_dir: str) -> dict:
             logger.warning(f"Could not write annotated_df.parquet ({e}); "
                            "pickle remains the source for the PSM table.")
 
+    cataloque = _load_cataloque_csv(output_dir)
+    if not cataloque.empty:
+        path = os.path.join(rd, "cataloque.parquet")
+        try:
+            _sanitize_for_parquet(cataloque).to_parquet(path, index=False)
+            written["cataloque"] = path
+        except Exception as e:
+            logger.warning(f"Could not write cataloque.parquet ({e}); "
+                           "CSV remains the source for the catalogue.")
+
     logger.info(f"Report data layer written to {rd} "
                 f"({', '.join(written) if written else 'nothing to export'})")
     return written
@@ -410,16 +453,32 @@ def mod_color_map(mods) -> dict:
 
 
 def ptm_landscape_figures(stats: pd.DataFrame, annot: pd.DataFrame,
-                          colors: dict):
-    """Donut of identified mod types (unique sites) + bar of tested sites."""
+                          colors: dict, cataloque: pd.DataFrame = None):
+    """Donut of identified mod types (unique sites) + bar of tested sites.
+
+    The identification summary is counted over the FULL catalogue
+    (cataloque.csv) when it is available: annotated_df is a filtered subset
+    of the catalogue and would undercount the identified sites. Falls back
+    to annotated_df when there is no catalogue (e.g. the Sage branch).
+    """
     figs = {}
 
-    if not annot.empty and "Modification" in annot.columns:
-        idf = annot[annot["Modification"] != "reference"].copy()
+    ident = annot
+    ident_src = "annotated PSMs"
+    if (cataloque is not None and not cataloque.empty
+            and "Modification" in cataloque.columns):
+        ident = cataloque
+        ident_src = "identification catalogue"
+
+    if not ident.empty and "Modification" in ident.columns:
+        idf = ident[ident["Modification"] != "reference"].copy()
         idf["Mods"] = idf["Modification"].astype(str).str.split("@").str[0]
-        if "position_in_protein" in idf.columns:
+        if {"id_prot", "position_in_protein"} <= set(idf.columns):
             idf = idf.dropna(subset=["position_in_protein"])
             idf = idf.drop_duplicates(subset=["id_prot", "position_in_protein", "Mods"])
+        elif "peptide" in idf.columns:
+            # catalogue without protein coordinates: peptide-level fallback
+            idf = idf.drop_duplicates(subset=["peptide", "Mods"])
         counts = idf["Mods"].value_counts()
         top, other = counts.head(8), counts.iloc[8:]
         labels, values = list(top.index), list(top.values)
@@ -436,7 +495,7 @@ def ptm_landscape_figures(stats: pd.DataFrame, annot: pd.DataFrame,
             hovertemplate="%{label}: %{value} sites (%{percent})<extra></extra>"))
         figs["pie"].update_layout(
             title="Identified modification sites by type<br>"
-                  "<sup>unique protein-position sites</sup>",
+                  f"<sup>unique protein-position sites, full {ident_src}</sup>",
             showlegend=True,
             legend=dict(orientation="v", x=1.0, y=0.5,
                         xanchor="left", yanchor="middle"),
@@ -1106,8 +1165,8 @@ def db_annotation_figures(db_ann: dict, colors: dict):
                 hovertemplate="%{x}: %{y} window matches<extra></extra>"))
         fig.update_layout(
             title="Identified sites found in the PTM databases<br>"
-                  "<sup>percentages are relative to all tested unique sites; "
-                  "window match = known PTM within ±7 residues</sup>",
+                  "<sup>percentages are relative to all identified unique sites "
+                  "(full catalogue); window match = known PTM within ±7 residues</sup>",
             barmode="group", yaxis_title="sites",
             legend=dict(orientation="h", y=1.14, x=0.5, xanchor="center"),
             **{**_BASE_LAYOUT, "margin": dict(t=110, b=50, l=70, r=30)})
@@ -1701,28 +1760,45 @@ def generate_report(output_dir: str,
     perm_pvals = load_permutation_pvalues(output_dir)
     spk = load_spikein(output_dir)
     annot = load_annotated(output_dir)
+    cataloque = load_cataloque(output_dir)
     fasta_seqs = load_fasta_dict(fasta_file)
 
     if stats.empty:
         raise FileNotFoundError(
             f"No {STAT_GLOB} files found in {output_dir}; run the statistics step first.")
 
+    # The modification summary (palette, cards, landscape) is counted over
+    # the full identification catalogue when it exists; the statistics
+    # tables only cover the quantified/tested subset.
+    ident = cataloque if (not cataloque.empty and "Modification" in cataloque.columns) else annot
+
     colors = mod_color_map(pd.concat([
         stats["modification"].dropna(),
-        annot["Modification"].dropna().astype(str).str.split("@").str[0]
-        if not annot.empty and "Modification" in annot.columns
+        ident["Modification"].dropna().astype(str).str.split("@").str[0]
+        if not ident.empty and "Modification" in ident.columns
         else pd.Series(dtype=str)]).unique())
 
     # ---- summary cards ----
     n_prot = stats["protein"].nunique()
     n_sites = stats["site"].nunique()
-    n_mods = stats["modification"].dropna().nunique()
+    n_mods = (ident.loc[ident["Modification"] != "reference", "Modification"]
+              .dropna().astype(str).str.split("@").str[0].nunique()
+              if not ident.empty and "Modification" in ident.columns
+              else stats["modification"].dropna().nunique())
     sig_hits = int(((stats["adj.P.Val"] < alpha) &
                     (stats["logFC"].abs() >= logfc_thr)).sum())
     n_contr = stats["contrast"].nunique()
     card_data = [("Proteins", n_prot), ("Tested sites", n_sites),
                  ("Modification types", n_mods), ("Contrasts", n_contr),
                  (f"Hits (adj.P&lt;{alpha}, |logFC|&ge;{logfc_thr})", sig_hits)]
+    if not cataloque.empty and {"id_prot", "position_in_protein",
+                                "Modification"} <= set(cataloque.columns):
+        n_ident = (cataloque.loc[cataloque["Modification"] != "reference"]
+                   .dropna(subset=["position_in_protein"])
+                   .drop_duplicates(subset=["id_prot", "position_in_protein",
+                                            "Modification"])
+                   .shape[0])
+        card_data.insert(2, ("Identified sites (catalogue)", n_ident))
     cards = "".join(
         f'<div class="card c{i % 5}"><div class="num">{v}</div>'
         f'<div class="lbl">{k}</div></div>' for i, (k, v) in enumerate(card_data))
@@ -1740,7 +1816,7 @@ def generate_report(output_dir: str,
         f'<div class="badges">{fam_badges}</div>')
 
     # ---- PTM landscape ----
-    land_figs = ptm_landscape_figures(stats, annot, colors)
+    land_figs = ptm_landscape_figures(stats, annot, colors, cataloque=cataloque)
     if land_figs:
         body = '<div class="fig-row">' + "".join(
             _fig_div(f, f"land_{k}") for k, f in land_figs.items()) + "</div>"

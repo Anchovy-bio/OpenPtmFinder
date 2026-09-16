@@ -97,8 +97,14 @@ def load_fasta_dict(fasta_file: str) -> Dict[str, str]:
 def target_decoy_filter(psm_df: pd.DataFrame,
                         fdr_threshold: float = 0.01,
                         score_column: str = "sage_discriminant_score",
-                        decoy_regex: str = r"DECOY|rev_") -> pd.DataFrame:
-    """Score-based target-decoy FDR for Sage discriminant scores."""
+                        decoy_regex: str = r"DECOY|rev_",
+                        correction: float = 1.0) -> pd.DataFrame:
+    """Score-based target-decoy FDR for Sage discriminant scores.
+
+    Uses the "+1" pseudo-decoy correction (Levitsky et al., J. Proteome Res.
+    2017): FDR = (D + 1) / T, which keeps the procedure from reporting
+    FDR = 0 when no decoy happened to pass the threshold.
+    """
     df = psm_df.copy()
     if score_column not in df.columns:
         raise KeyError(f"Sage score column '{score_column}' not found.")
@@ -107,9 +113,34 @@ def target_decoy_filter(psm_df: pd.DataFrame,
     is_decoy = df["is_decoy"].to_numpy(dtype=bool)
     df["decoy_cum"] = np.cumsum(is_decoy.astype(int))
     df["target_cum"] = np.cumsum((~is_decoy).astype(int))
-    df["FDR"] = df["decoy_cum"] / df["target_cum"].clip(lower=1)
+    df["FDR"] = (df["decoy_cum"] + correction) / df["target_cum"].clip(lower=1)
     df["qvalue"] = df["FDR"][::-1].cummin()[::-1]
     return df[(df["qvalue"] <= fdr_threshold) & (~df["is_decoy"])].copy()
+
+
+def discriminant_score_threshold(scores, is_decoy, fdr_threshold: float,
+                                 correction: float = 1.0) -> Optional[float]:
+    """
+    Pooled target-decoy q-value threshold for Sage discriminant scores
+    (higher = better) with the "+1" correction (Levitsky et al., 2017).
+
+    Returns the smallest score whose q-value does not exceed `fdr_threshold`,
+    or None when the pooled curve cannot resolve the requested level.
+    """
+    scores = np.asarray(scores, dtype=float)
+    is_decoy = np.asarray(is_decoy, dtype=bool)
+    ok = ~np.isnan(scores)
+    scores, is_decoy = scores[ok], is_decoy[ok]
+    if scores.size == 0:
+        return None
+    order = np.argsort(-scores, kind="mergesort")  # descending: higher score is better
+    s, d = scores[order], is_decoy[order]
+    T = np.cumsum(~d)
+    D = np.cumsum(d)
+    fdr_est = (D + correction) / np.maximum(T, 1)
+    q = np.minimum.accumulate(fdr_est[::-1])[::-1]
+    good = q <= fdr_threshold
+    return float(s[good][-1]) if good.any() else None
 
 
 def _strip_mods_except(peptide: str, keep_regex: str) -> str:
@@ -186,7 +217,6 @@ def map_mod_positions(results: pd.DataFrame,
     for row in results.itertuples(index=False):
         clean_pep = getattr(row, "peptide_clean", None)
         pep_ph = getattr(row, "peptide_phospho", None)
-        pep = getattr(row, "peptide", None)
         if not clean_pep or not pep_ph:
             continue
         offsets = _kept_mod_offsets(pep_ph, mod_keep_regex)
@@ -210,9 +240,8 @@ def map_mod_positions(results: pd.DataFrame,
                 rec = dict(base)
                 rec["protein"] = prot_id
                 rec["position_in_protein"] = int(start + off)
-                rec["peptide_phospho"] = pep_ph
+                rec["peptide"] = pep_ph
                 rec["Modification"] = mod_name
-                rec["peptide"] = pep
                 rows.append(rec)
     return pd.DataFrame(rows)
 
@@ -226,7 +255,7 @@ def samples_annotation_sage(full_df: pd.DataFrame, group_df_link: str) -> pd.Dat
         df = df.rename(columns={"filename": "file_name"})
     if "file_name" not in df.columns:
         raise KeyError("Sage results need a 'filename' or 'file_name' column.")
-    df['file_name'] = df['file_name'].str.split('.').str[0]
+
     try:
         group_df = pd.read_csv(group_df_link, sep=None, engine="python")
     except Exception as e:
@@ -292,6 +321,36 @@ def prepare_sage_phospho(sage_dir: str,
     all_mapped = []
     fdr_method = str(fdr_method or "spectrum_peptide_q").strip().lower()
 
+    # Pass 1 (discriminant_score method only): pool the discriminant scores of
+    # ALL Sage runs to compute an experiment-wide q-value threshold. When Sage
+    # is run file-by-file, its spectrum_q/peptide_q are per-file q-values and
+    # do not control the pooled FDR; the pooled threshold below restores
+    # experiment-wide control. Only the score and protein columns are read,
+    # so memory use stays tiny even for many large result files.
+    discr_threshold = None
+    if fdr_method == "discriminant_score":
+        logger.info("Pass 1/2: pooling Sage discriminant scores for experiment-wide FDR...")
+        pooled_scores, pooled_decoy = [], []
+        for d in result_dirs:
+            try:
+                slim = pd.read_csv(os.path.join(d, results_filename), sep="\t",
+                                   usecols=[score_column, "proteins"])
+            except Exception as e:
+                logger.warning(f"Cannot read scores from {d}: {e}")
+                continue
+            pooled_scores.append(pd.to_numeric(slim[score_column], errors="coerce").to_numpy(dtype=float))
+            pooled_decoy.append(slim["proteins"].astype(str).str.contains(
+                decoy_regex, case=False, regex=True).to_numpy(dtype=bool))
+        if pooled_scores:
+            discr_threshold = discriminant_score_threshold(
+                np.concatenate(pooled_scores), np.concatenate(pooled_decoy), fdr_threshold)
+        if discr_threshold is None:
+            logger.warning("Pooled discriminant-score FDR could not resolve the requested "
+                           "threshold (too few decoys). No PSMs will pass this filter.")
+        else:
+            logger.info(f"Pooled discriminant-score threshold at FDR {fdr_threshold}: "
+                        f"{discr_threshold:.4f}")
+
     for i, d in enumerate(result_dirs):
         logger.info(f"Sage preprocessing [{i + 1}/{len(result_dirs)}]: {d}")
         results = pd.read_csv(os.path.join(d, results_filename), sep="\t", low_memory=False)
@@ -300,8 +359,11 @@ def prepare_sage_phospho(sage_dir: str,
                 decoy_regex, case=False, regex=True)
 
         if fdr_method == "discriminant_score":
-            filtered = target_decoy_filter(results, fdr_threshold=fdr_threshold,
-                                           score_column=score_column, decoy_regex=decoy_regex)
+            if discr_threshold is None:
+                filtered = results.iloc[0:0].copy()
+            else:
+                filtered = results[(results[score_column] >= discr_threshold) &
+                                   (~results["is_decoy"])].copy()
         else:
             needed = {"spectrum_q", "peptide_q"}
             if not needed.issubset(results.columns):
@@ -337,7 +399,6 @@ def prepare_sage_phospho(sage_dir: str,
         tmt["scannr"] = tmt["scannr"].astype(str)
         annot_df["file_name"] = annot_df["file_name"].astype(str)
         tmt["file_name"] = tmt["file_name"].astype(str)
-        tmt['file_name'] = tmt['file_name'].str.split('.').str[0]
         tmt_small = tmt[["file_name", "scannr"] + intensity_cols].copy()
         merged = annot_df.merge(tmt_small, on=["file_name", "scannr"], how="inner")
         if merged.empty:

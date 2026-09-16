@@ -3,6 +3,9 @@ dbconnect.py — low-level external-API access.
 
 - get_protein_info_from_iptmnet / fetch_protein: per-protein iPTMnet
   substrate query used by ptm_annotation.py.
+- load_iptmnet_ptm_dump: offline access to a locally downloaded iPTMnet
+  dump (ptm.txt) used by ptm_annotation.py when the iPTMnet API server is
+  unavailable (iptmnet_source != 'api').
 - map_uniprot_ids: UniProt ID-mapping REST API
   (https://www.uniprot.org/id-mapping) resolving obsolete/secondary
   accessions to current primary accessions, so that proteins whose ids
@@ -26,40 +29,150 @@ logger = logging.getLogger(__name__)
 
 UNIPROT_IDMAPPING_API = "https://rest.uniprot.org/idmapping"
 
+# Transient HTTP statuses worth retrying (rate limiting / server overload).
+RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
 
-def get_protein_info_from_iptmnet(uniprot_id, session=None):
+
+def _request_with_retry(method, url, session=None, retries=3, timeout=30,
+                        backoff=2.0, max_delay=30.0, **kwargs):
+    """HTTP request with exponential backoff on transient failures.
+
+    Retries on 429/5xx responses (honouring the Retry-After header) and on
+    connection resets / timeouts / truncated bodies; any other HTTP error
+    (e.g. 404) is raised immediately. On persistent failure the LAST
+    exception is raised — callers must distinguish 'request failed'
+    (exception) from 'no data' (empty/None result), because treating a
+    server outage as 'no data' poisons the annotation caches with fake
+    all-negative results.
+    """
+    http = session if session is not None else requests
+    for attempt in range(retries + 1):
+        try:
+            resp = http.request(method, url, timeout=timeout, **kwargs)
+        except (requests.exceptions.ConnectionError,
+                requests.exceptions.Timeout,
+                requests.exceptions.ChunkedEncodingError) as e:
+            if attempt >= retries:
+                raise
+            delay = min(backoff * (2 ** attempt), max_delay)
+            logger.info(f"{type(e).__name__} for {url} — "
+                        f"retry {attempt + 1}/{retries} in {delay:.0f}s")
+            time.sleep(delay)
+            continue
+        if resp.status_code in RETRYABLE_STATUS_CODES and attempt < retries:
+            delay = min(backoff * (2 ** attempt), max_delay)
+            retry_after = resp.headers.get("Retry-After")
+            if retry_after:
+                try:  # server asks for a longer wait — honour it
+                    delay = max(delay, min(float(retry_after), 120.0))
+                except (TypeError, ValueError):
+                    pass
+            logger.info(f"HTTP {resp.status_code} from {url} — "
+                        f"retry {attempt + 1}/{retries} in {delay:.0f}s")
+            time.sleep(delay)
+            continue
+        resp.raise_for_status()
+        return resp
+
+
+def get_protein_info_from_iptmnet(uniprot_id, session=None, retries=4):
     """
     Fetch substrate PTM entries for one protein from the iPTMnet API.
 
     Args:
         uniprot_id (str): UniProt accession of the protein.
         session (requests.Session, optional): session for connection reuse.
+        retries (int): retries on transient failures (429/5xx, connection
+            resets) with exponential backoff.
 
     Returns:
-        pd.DataFrame or None
+        pd.DataFrame or None — None ONLY for a genuine miss (the protein is
+        unknown to iPTMnet (404) or has no substrate entries (empty body)).
+        A persistent server/network failure raises
+        requests.exceptions.RequestException so the caller can tell an outage
+        apart from a real negative.
     """
     base_url = "https://research.bioinformatics.udel.edu/iptmnet/api"
     endpoint = f"{uniprot_id}/substrate"
     url = f"{base_url}/{endpoint}"
 
     try:
-        # Reuse the session if one was provided
-        req = session.get(url, timeout=10) if session else requests.get(url, timeout=10)
-        req.raise_for_status()
-
-        data = req.text
-        df = pd.read_csv(StringIO(data), sep=",")
-        return df
-
-    except requests.exceptions.RequestException as e:
-        logger.warning(f"Request failed for {uniprot_id}: {e}")
-        return None
+        req = _request_with_retry("GET", url, session=session,
+                                  retries=retries, timeout=30)
+    except requests.exceptions.HTTPError as e:
+        if e.response is not None and e.response.status_code == 404:
+            return None  # accession unknown to iPTMnet — a genuine miss
+        raise
+    try:
+        return pd.read_csv(StringIO(req.text), sep=",")
     except pd.errors.EmptyDataError:
-        logger.warning(f"Empty response for {uniprot_id}")
-        return None
-    except Exception as e:
-        logger.warning(f"Failed to process the response for {uniprot_id}: {e}")
-        return None
+        return None  # known protein without substrate entries
+
+
+# ---------------------------------------------------------------------------
+# Local iPTMnet dump (offline fallback when the iPTMnet API server is down)
+# ---------------------------------------------------------------------------
+
+# Fixed column layout of ptm.txt (release 6.2+; tab-delimited, NO header
+# row — data starts at the first line; the order is documented in the
+# release readme, https://research.bioinformatics.udel.edu/iptmnet/download):
+#   ptm_type, source, substrate_UniProtAC, substrate_genename, organism,
+#   site, enzyme_UniProtAC, enzyme_genename, note, pmid
+PTM_DUMP_NAMES = ('ptm_type', 'source', 'substrate_UniProtAC',
+                  'substrate_genename', 'organism', 'site',
+                  'enzyme_UniProtAC', 'enzyme_genename', 'note', 'pmid')
+PTM_DUMP_USECOLS = ('ptm_type', 'substrate_UniProtAC', 'site')
+
+
+def load_iptmnet_ptm_dump(ptm_file, query_ids):
+    """Load substrate PTM entries from a locally downloaded iPTMnet dump.
+
+    Args:
+        ptm_file (str): path to ptm.txt of an iPTMnet release (tab-delimited,
+            headerless, fixed column order per the release readme; download:
+            https://research.bioinformatics.udel.edu/iptmnet/download ->
+            ptm.txt). A prepended header line is detected and skipped.
+        query_ids (iterable of str): accessions to select, matched EXACTLY
+            against the dump's substrate_UniProtAC. Isoform-suffixed dump
+            rows ('O00716-1') are selected only for the isoform id
+            'O00716-1', canonical rows ('O00716') only for the canonical id
+            — the same matching the API applies through its sub_form column
+            (a substrate query returns one row per proteoform, and the
+            caller merges on the exact form), so dump mode and API mode
+            annotate identically.
+
+    Returns:
+        pd.DataFrame with columns ptm_type, substrate_UniProtAC, site for
+        every dump row whose substrate accession is in query_ids.
+        The dump vocabulary is UPPERCASE ('PHOSPHORYLATION'); ptm_type is
+        returned in the mixed-case API vocabulary ('Phosphorylation') so
+        that normalize_iptmnet_type / classes_compatible behave exactly as
+        in the API mode (str.title() covers all release 6.2 values).
+
+    Raises:
+        FileNotFoundError / ValueError / pd.errors.ParserError: the dump is
+        missing or unreadable. The caller MUST treat this like a transport
+        failure (RuntimeError path in ptm_annotation) and not cache an
+        all-negative annotation.
+    """
+    wanted = sorted({str(q).strip() for q in query_ids})
+    # The release dump has NO header row; detect one anyway (a file with a
+    # prepended header line still parses) and skip it when present.
+    with open(ptm_file, 'r', encoding='utf-8', errors='replace') as fh:
+        first_field = fh.readline().split('\t')[0].strip().lower()
+    if first_field == 'ptm_type':
+        df = pd.read_csv(ptm_file, sep='\t', dtype=str, header=0,
+                         usecols=PTM_DUMP_USECOLS, on_bad_lines='skip')
+    else:
+        df = pd.read_csv(ptm_file, sep='\t', dtype=str, header=None,
+                         names=PTM_DUMP_NAMES, usecols=PTM_DUMP_USECOLS,
+                         on_bad_lines='skip')
+    df = df.dropna(subset=['substrate_UniProtAC', 'site'])
+    df['substrate_UniProtAC'] = df['substrate_UniProtAC'].str.strip()
+    # a few dump rows carry stray whitespace in the site field ('S25 ')
+    df['site'] = df['site'].str.strip()
+    df['ptm_type'] = df['ptm_type'].str.strip().str.lower().str.title()
+    return df[df['substrate_UniProtAC'].isin(wanted)]
 
 
 def fetch_protein(prot, session):
@@ -105,19 +218,22 @@ def map_uniprot_ids(uniprot_ids, session=None, poll_interval=2.0,
         dict: {submitted_id: current_primary_accession}. Ids UniProt could
         not map (deleted entries) are absent. Demerged accessions mapping to
         several current entries keep the first hit (a warning is logged).
-        Any network/API failure yields an empty dict so that annotation can
-        proceed without remapping.
+
+    Raises:
+        RuntimeError: the mapping job could not be submitted, polled or read
+            (network/API failure, job timeout). Callers MUST NOT treat this
+            as 'all ids unmappable' — otherwise a transient outage would be
+            cached as permanent negative mappings.
     """
     ids = sorted({str(i).strip() for i in uniprot_ids if str(i).strip()})
     if not ids:
         return {}
-    http = session if session is not None else requests
     try:
-        run = http.post(f"{UNIPROT_IDMAPPING_API}/run",
-                        data={"from": "UniProtKB_AC-ID", "to": "UniProtKB",
-                              "ids": ",".join(ids)},
-                        timeout=30)
-        run.raise_for_status()
+        run = _request_with_retry(
+            "POST", f"{UNIPROT_IDMAPPING_API}/run", session=session,
+            retries=4, timeout=30,
+            data={"from": "UniProtKB_AC-ID", "to": "UniProtKB",
+                  "ids": ",".join(ids)})
         job_id = run.json()["jobId"]
 
         deadline = time.time() + timeout
@@ -125,9 +241,9 @@ def map_uniprot_ids(uniprot_ids, session=None, poll_interval=2.0,
             # When the job finishes, the status endpoint redirects (303) to
             # the results payload; requests follows the redirect, so the
             # final JSON IS the results page (plus its Link header).
-            status = http.get(f"{UNIPROT_IDMAPPING_API}/status/{job_id}",
-                              timeout=30)
-            status.raise_for_status()
+            status = _request_with_retry(
+                "GET", f"{UNIPROT_IDMAPPING_API}/status/{job_id}",
+                session=session, retries=4, timeout=30)
             payload = status.json()
             if "jobStatus" in payload:  # NEW/RUNNING -> keep polling
                 if time.time() > deadline:
@@ -140,8 +256,8 @@ def map_uniprot_ids(uniprot_ids, session=None, poll_interval=2.0,
         results = list(payload.get("results", []))
         next_url = _next_page_url(status)
         while next_url:  # follow pagination for large jobs
-            page = http.get(next_url, timeout=30)
-            page.raise_for_status()
+            page = _request_with_retry("GET", next_url, session=session,
+                                       retries=4, timeout=30)
             results.extend(page.json().get("results", []))
             next_url = _next_page_url(page)
 
@@ -162,9 +278,7 @@ def map_uniprot_ids(uniprot_ids, session=None, poll_interval=2.0,
                            f"(first kept): {multi}")
         return mapping
     except Exception as e:
-        logger.warning(f"UniProt ID mapping unavailable ({e}); "
-                       f"proceeding without accession remapping.")
-        return {}
+        raise RuntimeError(f"UniProt ID mapping unavailable: {e}") from e
 
 
 # ---------------------------------------------------------------------------
@@ -227,6 +341,12 @@ def resolve_unmapped_ids(missing_ids, output_dir=None):
     negatives, the latter as identity pairs) are appended to the cache when
     output_dir is given.
 
+    Negatives are cached ONLY after a successfully completed mapping job:
+    if the UniProt API is unreachable, map_uniprot_ids raises BEFORE any
+    cache write, so a transient outage is never persisted as permanent
+    'unresolvable' identity pairs (previously a single connection reset
+    poisoned the cache for all submitted ids).
+
     Returns {original_id: current_id} for resolvable ids only.
     """
     ids = list(dict.fromkeys(str(i) for i in missing_ids))  # dedupe, keep order
@@ -243,6 +363,7 @@ def resolve_unmapped_ids(missing_ids, output_dir=None):
             todo.append(i)
     if not todo:
         return out
+    # raises RuntimeError on API failure — nothing is cached in that case
     new_map = map_uniprot_ids(todo)
     resolved = {k: v for k, v in new_map.items() if v and v != k}
     out.update(resolved)

@@ -24,10 +24,13 @@ from .functions import (
     fasta_concat,
     tmt_normalization,
     spectra_merge,
-    map_mod_position
+    map_mod_position,
+    load_catalogue_sites,
+    _release_memory
 )
-from .sage_preprocessing import prepare_sage_phospho
-from .ptm_annotation import annotate_sites_with_iptmnet
+from .sage_preprocessing import prepare_sage_phospho, load_fasta_dict
+from .ptm_annotation import (annotate_sites_with_iptmnet, normalize_mod_types,
+                             fill_glycan_residues_from_fasta)
 from .dbptm_annotation import annotate_sites_with_dbptm
 from .report import export_report_data, generate_report
 from .signor_annotation import annotate_sites_with_signor, build_signor_network
@@ -77,6 +80,33 @@ def _norm_cache_reusable(norm_df_path: str, norm_meta_path: str,
     except Exception:
         return False
     return meta.get("grouping") == _grouping_signature(grouping_file)
+
+
+def _site_key_set(df: pd.DataFrame) -> set:
+    """Set of (id_prot, position_in_protein, modified_peptide_x) tuples,
+    normalized for dtype-safe comparison of cached DB-annotation tables."""
+    keys = ['id_prot', 'position_in_protein', 'modified_peptide_x']
+    if df is None or df.empty or any(k not in df.columns for k in keys):
+        return set()
+    d = df[keys].copy()
+    d['position_in_protein'] = pd.to_numeric(d['position_in_protein'],
+                                             errors='coerce')
+    d = d.dropna(subset=['position_in_protein'])
+    return set(zip(d['id_prot'].astype(str),
+                   d['position_in_protein'].round().astype('int64'),
+                   d['modified_peptide_x'].astype(str)))
+
+
+def _db_cache_covers(cache_df: pd.DataFrame, sites_df: pd.DataFrame) -> bool:
+    """True when the cached DB annotation covers every site that must be
+    annotated now. The annotation input is the full identification
+    catalogue, so a cache written for an older (smaller) site set is
+    recomputed instead of silently leaving catalogue-only sites
+    unannotated."""
+    needed = _site_key_set(sites_df)
+    if not needed:
+        return True  # nothing to annotate — any cache (even empty) suffices
+    return needed <= _site_key_set(cache_df)
 
 
 def setup_logger(log_file_path, verbosity=DEFAULT_VERBOSITY):
@@ -253,6 +283,9 @@ def main():
     db_annotation = config.getboolean('PARAMETERS', 'db_annotation', fallback=True)
     iptmnet_rescue = config.getboolean('PARAMETERS', 'iptmnet_rescue', fallback=False)
     iptmnet_window = int(config.get('PARAMETERS', 'iptmnet_window', fallback=7))
+    # iPTMnet access mode: 'api' (default) or a path to a locally downloaded
+    # iPTMnet dump file ptm.txt (offline annotation when the server is down)
+    iptmnet_source = config.get('PARAMETERS', 'iptmnet_source', fallback='api').strip()
     # dbPTM annotation (optional, independent of iPTMnet, before statistics)
     dbptm_annotation = config.getboolean('PARAMETERS', 'dbptm_annotation', fallback=False)
     dbptm_window = int(config.get('PARAMETERS', 'dbptm_window',
@@ -273,6 +306,8 @@ def main():
     min_hits_for_fdr_calc = int(config.get('PARAMETERS', 'min_hits_for_fdr_calc', fallback=20))
     default_hyperscore_threshold = int(config.get('PARAMETERS', 'default_hyperscore_threshold', fallback=20))
     default_expect_threshold = float(config.get('PARAMETERS', 'default_expect_threshold', fallback=0.05))
+    msfragger_decoy_regex = config.get('PARAMETERS', 'msfragger_decoy_regex', fallback=r'DECOY_')
+    max_ref_psms_per_protein_file = int(config.get('PARAMETERS', 'max_ref_psms_per_protein_file', fallback=25))
 
     # --- statistics module parameters ([STATISTICS] section) ---
     method = config.get('STATISTICS', 'calculating_method', fallback='aggregate')
@@ -366,7 +401,7 @@ def main():
     logger.info(f'STATS PARAMETERS:\n  - calculating_method: {method}\n  - type_experiment: {type_experiment}\n  - min_batches: {min_batches}\n  - min_sites_mod: {min_sites_mod}\n  - min_ref: {min_ref}\n  - min_obs_per_site: {min_obs_per_site}\n  - min_pairs_for_stoich: {min_pairs_for_stoich}\n  - min_sites_for_common: {min_sites_for_common}\n  - min_sites_eb: {min_sites_eb}\n  - icc_mode: {icc_mode}\n  - fixed_icc: {fixed_icc}\n  - huber_c: {huber_c}\n  - huber_iters: {huber_iters}\n  - var_floor_pct: {var_floor_pct}\n  - eb_d0_floor: {eb_d0_floor}\n  - eb_d0_ceil: {eb_d0_ceil}\n  - exclude_modifications: {exclude_modifications}\n  - modification_aliases: {modification_aliases!r}\n  - run_permutation: {run_permutation}\n  - n_perm: {n_perm}\n  - perm_alpha: {perm_alpha}\n  - perm_logfc_thresh: {perm_logfc_thresh}\n  - perm_exact_threshold: {perm_exact_threshold}\n  - perm_seed: {perm_seed}\n  - perm_calib_perms: {perm_calib_perms}\n  - run_spikein: {run_spikein}\n  - spike_effects: {spike_effects}\n  - spike_fraction: {spike_fraction}\n  - spike_reps: {spike_reps}')
     logger.info(f'NORMALIZATION PARAMETERS:\n  - norm_target: {norm_target}\n  - norm_min_fraction_valid: {norm_min_fraction_valid}\n  - norm_use_gis_for_batch: {norm_use_gis_for_batch}')
     logger.info(f'INPUT/PREPROCESSING:\n  - search_engine: {search_engine}\n  - sage_results_filename: {sage_results_filename}\n  - sage_tmt_filename: {sage_tmt_filename}\n  - sage_intensity_prefix: {sage_intensity_prefix}\n  - sage_fdr_method: {sage_fdr_method}\n  - sage_mod_keep_regex: {sage_mod_keep_regex}\n  - sage_mod_name: {sage_mod_name}\n  - sage_require_mod: {sage_require_mod}\n  - sage_map_all_proteins: {sage_map_all_proteins}')
-    logger.info(f'DB ANNOTATION:\n  - db_annotation: {db_annotation}\n  - iptmnet_rescue: {iptmnet_rescue}\n  - iptmnet_window: {iptmnet_window}\n  - dbptm_annotation: {dbptm_annotation}\n  - dbptm_window: {dbptm_window}\n  - signor_annotation: {signor_annotation}\n  - signor_organism: {signor_organism}\n  - signor_network: {signor_network}\n  - signor_max_workers: {signor_max_workers}')
+    logger.info(f'DB ANNOTATION:\n  - db_annotation: {db_annotation}\n  - iptmnet_rescue: {iptmnet_rescue}\n  - iptmnet_window: {iptmnet_window}\n  - iptmnet_source: {iptmnet_source}\n  - dbptm_annotation: {dbptm_annotation}\n  - dbptm_window: {dbptm_window}\n  - signor_annotation: {signor_annotation}\n  - signor_organism: {signor_organism}\n  - signor_network: {signor_network}\n  - signor_max_workers: {signor_max_workers}')
 
     # Marker of a successfully completed statistical calculation
     # (per-mod CSV files carry suffixes and cannot serve as a single cache file)
@@ -453,7 +488,8 @@ def main():
                     logger, "processing pepXML files",
                     process_pepxml_files, cataloque, pepxml_dir,
                     mass_tolerance, fdr_threshold, sorting_pepxml, nproc,
-                    min_hits_for_fdr_calc, default_hyperscore_threshold, default_expect_threshold)
+                    min_hits_for_fdr_calc, default_hyperscore_threshold, default_expect_threshold,
+                    decoy_regex=msfragger_decoy_regex)
                 if pepxml_res is None:
                     sys.exit(1)
                 all_psms_df, cataloque, results_unique_mods = pepxml_res
@@ -485,10 +521,12 @@ def main():
                 cataloque = pd.read_csv(cataloque_csv_path)
                 merge_res = safe_execute(
                     logger, "merge cataloque and pepxml dfs",
-                    spectra_merge, cataloque, all_psms_df, unimod_search
+                    spectra_merge, cataloque, all_psms_df, unimod_search,
+                    max_ref_psms_per_protein_file=max_ref_psms_per_protein_file
                 )
                 del cataloque
                 del all_psms_df
+                _release_memory()   # return the freed heap pages to the OS
                 if merge_res is None:
                     sys.exit(1)
                 psm_filtered, psms_zero = merge_res
@@ -519,11 +557,17 @@ def main():
                     axis=1
                 )
                 filtered_df = safe_execute(logger, "prediction RT", prediction_rt, all_psms_df)
-                if filtered_df is not None:
-                    filtered_df.to_pickle(filtered_psms_pickle_path)
-                    logger.info(f"Predicted RT saved in {filtered_psms_pickle_path}")
-                    del filtered_df
-                    del all_psms_df
+                if filtered_df is None:
+                    # RT calibration impossible (e.g. too few calibration
+                    # PSMs): keep ALL PSMs without RT-outlier filtering
+                    # instead of losing the whole peptide set.
+                    logger.warning("RT prediction unavailable — keeping all PSMs "
+                                   "without RT-outlier filtering.")
+                    filtered_df = all_psms_df
+                filtered_df.to_pickle(filtered_psms_pickle_path)
+                logger.info(f"Predicted RT saved in {filtered_psms_pickle_path}")
+                del filtered_df
+                del all_psms_df
 
 
             # Step 5: filtered_df_with_intens
@@ -534,21 +578,24 @@ def main():
             else:
                 filtered_df = pd.read_pickle(filtered_psms_pickle_path)
                 psms_zero = pd.read_pickle(psms_zero_path)
-                cataloque = pd.concat([filtered_df[['file_name','index spectrum']].copy(),
-                                       psms_zero[['file_name','index spectrum']].copy()], ignore_index = True
-                                     )
+                # concat already copies; no need for .copy() on the slices
+                cataloque = pd.concat([filtered_df[['file_name','index spectrum']],
+                                       psms_zero[['file_name','index spectrum']]], ignore_index = True
+                                     ).drop_duplicates()
                 del psms_zero
-                results_df = safe_execute(logger, "intensities from mzML", intensity, mzml_dir, cataloque.drop_duplicates(), output_dir, nproc)
+                results_df = safe_execute(logger, "intensities from mzML", intensity, mzml_dir, cataloque, output_dir, nproc)
+                del cataloque
                 if results_df is not None:
                     filtered_df = filtered_df.merge(results_df, how = 'left',on=['file_name','index spectrum'])
                     filtered_df.to_pickle(intens_pickle_path)
                     del filtered_df
-                    del cataloque
                     psms_zero = pd.read_pickle(psms_zero_path)
                     psms_zero = psms_zero.merge(results_df, how = 'left', on=['file_name','index spectrum'])
                     psms_zero.to_pickle(intens_zero_path)
                     logger.info(f"The dataframe with intensities is saved in {intens_pickle_path}")
                     del psms_zero
+                    del results_df      # was kept alive through the next stage
+                    _release_memory()
                 else:
                     sys.exit(1)
 
@@ -570,9 +617,15 @@ def main():
                     del filtered_df_with_intens
                     del psms_zero
                     del annot_df
+                    _release_memory()
                     final_df = final_df[~final_df['m/z'].isna()]
                     annot_df = safe_execute(logger, "annotation of TMT labels", tags_annotation, final_df,
                                                            type_tmt, output_dir, nproc)
+                    # the raw m/z/intensity table must not outlive its use:
+                    # it is the largest object of this stage and would stay
+                    # in RSS through all the following steps
+                    del final_df
+                    _release_memory()
                     if annot_df is None: sys.exit(1)
                     for c in ['m/z', 'intensity', 'Unnamed: 0']:
                         if c in annot_df.columns:
@@ -586,16 +639,14 @@ def main():
         norm_df_path = os.path.join(output_dir, "normalization_df.pickle")
         norm_meta_path = norm_df_path + ".meta.json"
 
-        # The cached normalized table embeds the TMT_group* annotation of the
-        # grouping file. Reuse it only when the grouping file is unchanged AND
-        # recalculation was not forced — otherwise a grouping-file edit (e.g.
-        # a third experimental group added) would silently produce the old,
-        # incomplete set of contrasts.
-        if not _norm_cache_reusable(norm_df_path, norm_meta_path, group_df_link,
-                                    force_recalc=args.recalc_results):
-            if os.path.exists(norm_df_path):
-                logger.info("Grouping file changed or recalculation forced — "
-                            "re-running sample annotation and normalization.")
+        def _run_normalization():
+            """(Re)build the cached normalized table from annotated_df.pickle."""
+            if not os.path.exists(annotated_pickle_path):
+                logger.error(f"Cannot (re)build the normalized table: "
+                             f"{annotated_pickle_path} not found. Re-run the "
+                             f"annotation step (remove .stats_complete and use "
+                             f"--recalc_results with the upstream files present).")
+                sys.exit(1)
             logger.info(f"Start normalisation.")
             annot_df = pd.read_pickle(annotated_pickle_path)
             # modifications excluded from the analysis (from config, plain
@@ -620,19 +671,31 @@ def main():
                                         annot_df, group_df_link)
                 if annot_df is None: sys.exit(1)
 
-            stats_df = safe_execute(logger, "normalization", tmt_normalization, annot_df,
+            norm_df = safe_execute(logger, "normalization", tmt_normalization, annot_df,
                                    intensity_prefix=norm_intensity_prefix,
                                    min_fraction_valid=norm_min_fraction_valid,
                                    use_gis_for_batch=norm_use_gis_for_batch,
                                    normalize_target=norm_target,
                                    type_experiment=type_experiment,
                                    duplicate_spectrum=['spectrum_y'])
-            if stats_df is None: sys.exit(1)
-            stats_df.to_pickle(norm_df_path)
+            if norm_df is None: sys.exit(1)
+            norm_df.to_pickle(norm_df_path)
             with open(norm_meta_path, "w", encoding="utf-8") as fh:
                 json.dump({"grouping": _grouping_signature(group_df_link)}, fh)
             del annot_df
-            del stats_df
+            del norm_df
+
+        # The cached normalized table embeds the TMT_group* annotation of the
+        # grouping file. Reuse it only when the grouping file is unchanged AND
+        # recalculation was not forced — otherwise a grouping-file edit (e.g.
+        # a third experimental group added) would silently produce the old,
+        # incomplete set of contrasts.
+        if not _norm_cache_reusable(norm_df_path, norm_meta_path, group_df_link,
+                                    force_recalc=args.recalc_results):
+            if os.path.exists(norm_df_path):
+                logger.info("Grouping file changed or recalculation forced — "
+                            "re-running sample annotation and normalization.")
+            _run_normalization()
 
         if sorting_pepxml == 'True':
             logger.error("sorting_pepxml='True' is not supported by the current "
@@ -640,23 +703,197 @@ def main():
                          "per-channel missingness directly). Set sorting_pepxml=False.")
             sys.exit(1)
 
+        is_phospho_experiment = type_experiment.strip().lower() == 'phospho enrichment'
+
+        # FASTA sequences for the glycan linkage typing of residue-less
+        # labels in _prepare_stats_df — loaded lazily and only once.
+        _fasta_cache = {}
+
+        def _fasta_dict():
+            if 'dict' not in _fasta_cache:
+                try:
+                    _fasta_cache['dict'] = (load_fasta_dict(fasta_file)
+                                            if fasta_file else {})
+                except Exception as e:
+                    logger.warning(f"Could not load the FASTA for glycan "
+                                   f"residue typing: {e}")
+                    _fasta_cache['dict'] = {}
+            return _fasta_cache['dict']
+
+        def _prepare_stats_df(df):
+            """Bring the loaded normalized table to the type-level vocabulary.
+
+            Applies the config modification_aliases, splits 'Mod@AA' labels
+            into the type-level 'Modification' plus the 'mod_AA' column and —
+            for the whole-proteome branch — reassigns every modification
+            TYPE to its normalized PTM class via normalize_mod ('Phospho' ->
+            'Phosphorylation', 'Methyl'/'di-Methylation' -> 'Methylation',
+            'SNO' -> 'S-Nitrosylation', ...). The type reassignment is NOT
+            tied to db_annotation: it is a fixed part of the modification
+            vocabulary and happens on EVERY run. Only SITE positions are
+            db_annotation/iptmnet_rescue-dependent (see the iPTMnet block).
+            """
+            # modification aliases from the config: comma-separated
+            # "regex_pattern=replacement" pairs
+            if 'Modification' in df.columns and modification_aliases:
+                for alias in re.split(r'\s*,\s*', modification_aliases):
+                    if '=' in alias:
+                        pattern, repl = alias.split('=', 1)
+                        df['Modification'] = df['Modification'].str.replace(
+                            pattern.strip(), repl.strip(), regex=True)
+
+            # Type-level modification vocabulary: from here on ALL computations
+            # and intermediate steps (funnel, DB annotation, per-mod grouping,
+            # statistics) operate on the modification TYPE only, without the
+            # amino-acid binding. The labelled amino acid is kept in the
+            # separate 'mod_AA' column and reappears in the result tables
+            # ('Methyl@K' -> 'Methyl' + 'K'). Split only once — a label may
+            # carry several residues ('Hex@T@N' -> 'Hex' + 'T@N').
+            if 'Modification' in df.columns:
+                _mod_split = df['Modification'].astype('string').str.split('@', n=1)
+                df['mod_AA'] = _mod_split.str[1]
+                df['Modification'] = _mod_split.str[0]
+
+            # Glycan-composition labels without a residue suffix ('Hex',
+            # 'HexNAc', ...) cannot be linkage-typed from the label alone —
+            # they would survive normalization as pseudo-types and fragment
+            # the per-modification statistics. Take the residue from the
+            # FASTA at the site position (N -> N-Glycosylation, S/T ->
+            # O-Glycosylation) BEFORE the class mapping below.
+            if not is_phospho_experiment and 'Modification' in df.columns:
+                df = fill_glycan_residues_from_fasta(df, _fasta_dict())
+
+            # Reassign the modification types to normalized PTM classes —
+            # ALWAYS (independent of db_annotation). 'reference' and
+            # already-normalized labels pass through unchanged. The mapping
+            # is residue-aware via the 'mod_AA' column, so glycan composition
+            # labels are linkage-typed as well ('Hex'@N -> N-Glycosylation,
+            # 'HexNAc'@S -> O-Glycosylation, 'Hex'@T@N -> N-Glycosylation).
+            if not is_phospho_experiment and 'Modification' in df.columns:
+                _before = df['Modification']
+                _mapped = normalize_mod_types(
+                    _before, df['mod_AA'] if 'mod_AA' in df.columns else None)
+                df['Modification'] = _mapped.astype('string')
+                # Report the mapping per unique OLD type. Do NOT zip two
+                # independent unique() lists here: several labels may collapse
+                # into one class ('Acetyl'+'Acetylhypusine' -> 'Acetylation',
+                # 'Methyl'+'di-Methylation' -> 'Methylation'); the mapped
+                # unique list is then shorter and every reported pair after
+                # the collapse point would be misaligned by one position.
+                _changed = {}
+                for _old, _new in zip(_before, _mapped):
+                    if pd.notna(_old) and pd.notna(_new) and _old != _new:
+                        _changed.setdefault(str(_old), set()).add(str(_new))
+                _changed = {k: (sorted(v) if len(v) > 1 else next(iter(v)))
+                            for k, v in _changed.items()}
+                if _changed:
+                    logger.info(f"Modification types reassigned to normalized PTM "
+                                f"classes (db_annotation-independent): {_changed}")
+            return df
+
+        def _n_modified_rows(df):
+            """Rows carrying a real modification (not the 'reference' label)."""
+            if 'Modification' not in df.columns:
+                return 0
+            return int((df['Modification'].notna()
+                        & (df['Modification'] != 'reference')).sum())
+
         logger.info(f"Start calculate statistics.")
         if os.path.exists(norm_df_path):
-            stats_df = pd.read_pickle(norm_df_path)
+            stats_df = _prepare_stats_df(pd.read_pickle(norm_df_path))
         else:
             logger.error(f"Normalized data not found at {norm_df_path}.")
             sys.exit(1)
 
-        # modification aliases from the config: comma-separated
-        # "regex_pattern=replacement" pairs
-        if 'Modification' in stats_df.columns and modification_aliases:
-            for alias in re.split(r'\s*,\s*', modification_aliases):
-                if '=' in alias:
-                    pattern, repl = alias.split('=', 1)
-                    stats_df['Modification'] = stats_df['Modification'].str.replace(
-                        pattern.strip(), repl.strip(), regex=True)
+        # Guard against an empty/poisoned normalization cache: with zero
+        # modified PSMs the statistics step would run vacuously and STILL
+        # write the .stats_complete marker, poisoning every subsequent run.
+        # Regenerate the cache once from annotated_df.pickle; if it comes
+        # back empty again, stop loudly WITHOUT writing the marker.
+        if not is_phospho_experiment and _n_modified_rows(stats_df) == 0:
+            logger.warning(f"The normalized table at {norm_df_path} contains no "
+                           "modified PSMs — the cache is stale or was produced from "
+                           "a broken intermediate state. Re-running sample "
+                           "annotation and normalization from annotated_df.pickle.")
+            _run_normalization()
+            stats_df = _prepare_stats_df(pd.read_pickle(norm_df_path))
+            if _n_modified_rows(stats_df) == 0:
+                _ref_n = (int((stats_df['Modification'] == 'reference').sum())
+                          if 'Modification' in stats_df.columns else 'n/a')
+                _mod_vals = (sorted(stats_df['Modification'].dropna().unique())[:10]
+                             if 'Modification' in stats_df.columns else 'n/a')
+                logger.error(
+                    f"Still no modified PSMs after regenerating the normalized "
+                    f"table (rows={len(stats_df)}, reference rows={_ref_n}, "
+                    f"Modification values sample={_mod_vals}). Check the grouping "
+                    f"file (file_name/batch must match the TMT channel table) and "
+                    f"annotated_df.pickle. The .stats_complete marker was NOT "
+                    f"written — fix the inputs and re-run.")
+                sys.exit(1)
+            logger.info(f"Regenerated normalized table: {_n_modified_rows(stats_df)} "
+                        f"modified PSM rows recovered.")
 
-        is_phospho_experiment = type_experiment.strip().lower() == 'phospho enrichment'
+        # --- identification catalogue: the master site set ----------------
+        # cataloque.csv holds ALL identified modified peptides (AA_stat +
+        # pepXML confirmation); the quantified table (stats_df) is a filtered
+        # subset of it (RT/mzML/exclude-modification/normalization funnel).
+        # Database annotation and the identification summaries must therefore
+        # be based on the catalogue, not on the quantified subset.
+        catalogue_sites = pd.DataFrame()
+        if not is_phospho_experiment and search_engine != 'sage':
+            catalogue_sites = load_catalogue_sites(
+                os.path.join(output_dir, 'cataloque.csv'),
+                exclude_modifications=exclude_modifications,
+                modification_aliases=modification_aliases,
+                fasta_file=fasta_file)
+
+        # Funnel check: every catalogue modification must reach the
+        # statistical analysis. Modifications absent from stats_df lost all
+        # their PSMs in the quantification funnel (RT outliers, missing mzML
+        # intensities, exclude_modifications) — log them explicitly instead
+        # of silently skipping.
+        if (not catalogue_sites.empty
+                and {'Modification', 'modified_peptide_x'} <= set(stats_df.columns)):
+            cat_mods = set(catalogue_sites['Modification'].dropna().unique())
+            stat_mods = set(stats_df.loc[stats_df['Modification'] != 'reference',
+                                         'Modification'].dropna().unique())
+            n_cat_pep = catalogue_sites['modified_peptide_x'].nunique()
+            n_stat_pep = stats_df.loc[stats_df['Modification'] != 'reference',
+                                      'modified_peptide_x'].nunique()
+            logger.info(f"Identification funnel: catalogue={n_cat_pep} unique "
+                        f"modified peptides ({len(cat_mods)} modification types) -> "
+                        f"quantified table={n_stat_pep} unique modified peptides "
+                        f"({len(stat_mods)} modification types).")
+            missing_mods = sorted(cat_mods - stat_mods)
+            if missing_mods:
+                logger.warning(f"Modifications from the catalogue without "
+                               f"quantified PSMs (not testable, DB-annotated "
+                               f"only): {missing_mods}")
+
+        # Input for the database annotations (iPTMnet/dbPTM/SIGNOR): ALL
+        # identified sites — the full catalogue plus the quantified table.
+        # The union with stats_df also covers rescued positions, so the
+        # merge into stats_df still matches after iptmnet_rescue (rebuilt
+        # after the rescue, see below). Reference rows are excluded: the
+        # annotation functions themselves annotate NON-reference
+        # modifications only, and reference keys (position 0) would make the
+        # cache-coverage check fail on every rerun (the cached annotation
+        # never contains them), forcing a full re-fetch each time.
+        _db_input_keys = ['id_prot', 'position_in_protein',
+                          'modified_peptide_x', 'Modification']
+
+        def build_db_annotation_input():
+            if (is_phospho_experiment
+                    or not set(_db_input_keys) <= set(stats_df.columns)):
+                return stats_df
+            quant_sites = stats_df.loc[
+                stats_df['Modification'] != 'reference', _db_input_keys]
+            return pd.concat([catalogue_sites, quant_sites],
+                             ignore_index=True).drop_duplicates(
+                                 subset=['id_prot', 'position_in_protein',
+                                         'modified_peptide_x'])
+
+        db_annotation_input = build_db_annotation_input()
 
         # --- shared UniProt accession-mapping cache -----------------------
         # Obsolete/secondary UniProt accessions (unknown to iPTMnet/dbPTM/
@@ -670,21 +907,34 @@ def main():
             os.remove(idmap_path)  # force re-resolution of obsolete accessions
 
         # --- site annotation via iPTMnet (runs BEFORE statistics) ---
-        # db_annotation=True: unique sites are annotated against iPTMnet and
-        # the FASTA; the result is cached in output_dir/iptmnet_positions.csv
-        # and reused on reruns (reset with --recalc_results).
-        # iptmnet_rescue=True: rescued positions replace the original
-        # position_in_protein/Modification; False — the annotation columns
-        # (in_iPTM, perhapse_*, rescued_*) are added for information only.
+        # db_annotation=True: ALL identified unique sites (the full catalogue
+        # plus the quantified table — db_annotation_input) are annotated
+        # against iPTMnet and the FASTA; the result is cached in
+        # output_dir/iptmnet_positions.csv and reused on reruns as long as it
+        # covers the current catalogue (reset with --recalc_results).
+        # When the annotation is available, rescued_ptm_type refines the
+        # modification TYPE of every matched site — ALWAYS (type reassignment
+        # is not tied to db_annotation; normalize_mod in _prepare_stats_df
+        # already mapped the labels of unmatched sites). Only SITE positions
+        # are gated: iptmnet_rescue=True replaces position_in_protein with
+        # the rescued position; False — positions stay original and the
+        # annotation columns (in_iPTM, perhapse_*) are informational only.
         if (not is_phospho_experiment) and db_annotation:
             annotation_path = os.path.join(output_dir, 'iptmnet_positions.csv')
+            cres = None
             if os.path.isfile(annotation_path) and not args.recalc_results:
-                logger.info(f"Loading cached iPTMnet annotation from {annotation_path}")
-                cres = pd.read_csv(annotation_path)
-            else:
+                cres_cached = pd.read_csv(annotation_path)
+                if _db_cache_covers(cres_cached, db_annotation_input):
+                    logger.info(f"Loading cached iPTMnet annotation from {annotation_path}")
+                    cres = cres_cached
+                else:
+                    logger.info("Cached iPTMnet annotation does not cover the "
+                                "current catalogue — re-annotating all sites.")
+            if cres is None:
                 cres = safe_execute(logger, "iPTMnet site annotation", annotate_sites_with_iptmnet,
-                                    stats_df, fasta_file=fasta_file, window=iptmnet_window,
-                                    max_workers=nproc, output_dir=output_dir)
+                                    db_annotation_input, fasta_file=fasta_file, window=iptmnet_window,
+                                    max_workers=nproc, output_dir=output_dir,
+                                    iptmnet_source=iptmnet_source)
                 if cres is None or cres.empty:
                     logger.warning("iPTMnet annotation produced no results; using original positions.")
                     cres = None
@@ -705,24 +955,38 @@ def main():
                     subset=['id_prot', 'position_in_protein', 'modified_peptide_x', 'Modification',
                             'spectrum_y', 'rescued_position', 'rescued_ptm_type'])
 
+                # Type refinement from the database annotation — ALWAYS:
+                # a matched iPTMnet entry knows the PTM class at least as
+                # well as the raw search label. 'reference' rows are never
+                # touched, and unmatched sites keep the normalize_mod class.
+                _type_mask = (stats_df['rescued_ptm_type'].notna()
+                              & (stats_df['Modification'] != 'reference'))
+                if _type_mask.any():
+                    stats_df.loc[_type_mask, 'Modification'] = \
+                        stats_df.loc[_type_mask, 'rescued_ptm_type'].astype('string')
+
+                # Position rescue — ONLY under iptmnet_rescue=True (sites are
+                # reassessed exclusively via this parameter).
                 if iptmnet_rescue:
                     logger.info("iptmnet_rescue=True: rescued positions replace the original ones.")
-                    mask = stats_df['rescued_position'].isna()
-                    stats_df.loc[mask, 'rescued_position'] = stats_df.loc[mask, 'position_in_protein']
-                    mask = stats_df['rescued_ptm_type'].isna()
-                    stats_df.loc[mask, 'rescued_ptm_type'] = stats_df.loc[mask, 'Modification']
-                    stats_df.loc[stats_df['Modification'] == 'reference', 'rescued_ptm_type'] = 'reference'
-                    del stats_df['position_in_protein']
-                    del stats_df['Modification']
-                    stats_df.rename(columns={'rescued_position': 'position_in_protein',
-                                             'rescued_ptm_type': 'Modification'}, inplace=True)
+                    _pos_mask = (stats_df['rescued_position'].notna()
+                                 & (stats_df['Modification'] != 'reference'))
+                    if _pos_mask.any():
+                        stats_df.loc[_pos_mask, 'position_in_protein'] = \
+                            stats_df.loc[_pos_mask, 'rescued_position']
                     stats_df['position_in_protein'] = stats_df['position_in_protein'].astype('int')
+                else:
+                    logger.info("iptmnet_rescue=False: keeping the original positions.")
+                # rescued_* have served their purpose (nothing downstream
+                # references them); the perhapse_* columns stay informational.
+                del stats_df['rescued_position'], stats_df['rescued_ptm_type']
             else:
                 stats_df = stats_df.drop_duplicates(
                     subset=['id_prot', 'position_in_protein', 'modified_peptide_x',
                             'Modification', 'spectrum_y'])
         elif not is_phospho_experiment:
-            logger.info("db_annotation=False; using original positions.")
+            logger.info("db_annotation=False; using original positions "
+                        "(modification types were still reassigned to PTM classes).")
             stats_df = stats_df.drop_duplicates(subset=['id_prot','position_in_protein','modified_peptide_x',
                                                         'Modification','spectrum_y'])
         else:
@@ -733,28 +997,38 @@ def main():
                 stats_df['peptide_clean'] = stats_df['peptide'].astype(str).str.replace(r'[^A-Z]', '', regex=True)
             if 'isotope_error' not in stats_df.columns:
                 stats_df['isotope_error'] = 0
-            stats_df = stats_df.drop_duplicates(
-                    subset=['file_name', 'scannr','protein', 'position_in_protein','peptide'])
+            stats_df = stats_df.drop_duplicates().reset_index(drop=True)
 
         # --- site annotation via dbPTM (optional, before statistics) ---
-        # dbptm_annotation=True: unique sites are additionally annotated
+        # dbptm_annotation=True: ALL identified unique sites (the full
+        # catalogue plus the quantified table) are additionally annotated
         # against dbPTM (per-protein info.php page requests, without
         # downloading the whole database). The columns are purely
         # informational (in_dbPTM, dbptm_ptm_types, dbptm_pmids, perhapse_*):
         # original and rescued positions are left unchanged.
         # The result is cached in output_dir/dbptm_positions.csv
-        # (reset with --recalc_results). Independent of db_annotation (iPTMnet).
+        # (reused while it covers the current catalogue; reset with
+        # --recalc_results). Independent of db_annotation (iPTMnet).
         if (not is_phospho_experiment) and dbptm_annotation:
+            # iPTMnet rescue above may have replaced stats_df positions —
+            # rebuild the input so the dbPTM merge below still matches.
+            db_annotation_input = build_db_annotation_input()
             dbptm_path = os.path.join(output_dir, 'dbptm_positions.csv')
+            dres = None
             if os.path.isfile(dbptm_path) and not args.recalc_results:
-                logger.info(f"Loading cached dbPTM annotation from {dbptm_path}")
                 # dtype='string': the PMID column must not become a float
-                dres = pd.read_csv(dbptm_path,
-                                   dtype={'dbptm_ptm_types': 'string',
-                                          'dbptm_pmids': 'string'})
-            else:
+                dres_cached = pd.read_csv(dbptm_path,
+                                          dtype={'dbptm_ptm_types': 'string',
+                                                 'dbptm_pmids': 'string'})
+                if _db_cache_covers(dres_cached, db_annotation_input):
+                    logger.info(f"Loading cached dbPTM annotation from {dbptm_path}")
+                    dres = dres_cached
+                else:
+                    logger.info("Cached dbPTM annotation does not cover the "
+                                "current catalogue — re-annotating all sites.")
+            if dres is None:
                 dres = safe_execute(logger, "dbPTM site annotation", annotate_sites_with_dbptm,
-                                    stats_df, fasta_file=fasta_file, window=dbptm_window,
+                                    db_annotation_input, fasta_file=fasta_file, window=dbptm_window,
                                     max_workers=nproc, output_dir=output_dir)
                 if dres is None or dres.empty:
                     logger.warning("dbPTM annotation produced no results.")
@@ -777,7 +1051,16 @@ def main():
                     how='left',
                     on=['id_prot', 'position_in_protein', 'modified_peptide_x'])
 
-        mods = sorted(m for m in stats_df['Modification'].dropna().unique() if m != 'reference')
+        # 'Modification' is already type-level (the amino acid was moved to
+        # 'mod_AA' above); the split below is only a safety net for labels
+        # injected later (e.g. iPTMnet class names on the rescue path).
+        # ALL per-mod grouping below uses EXACT matching on this series —
+        # never substring or regex matching: 'Methyl' is a substring of
+        # 'di-Methylation', 'Hex' of 'HexNAc', and '+'/'(' are regex
+        # metacharacters, so str.contains() both over- and under-matches
+        # modification types.
+        mod_type = stats_df['Modification'].astype('string').str.split('@').str[0]
+        mods = sorted(m for m in mod_type.dropna().unique() if m != 'reference')
         logger.info(f"Modifications to test ({len(mods)}): {mods}")
 
         ref_mask_all = stats_df['Modification'] == 'reference'
@@ -807,7 +1090,8 @@ def main():
             """
             pairs = []
             for _, site_df in sub.groupby(['id_prot', 'position_in_protein']):
-                mod_rows = site_df[site_df['Modification'] == mod]
+                # type-level match, consistent with the per-mod masks below
+                mod_rows = site_df[mod_type.loc[site_df.index] == mod]
                 ref_rows = site_df[site_df['Modification'] == 'reference']
                 if mod_rows.empty or ref_rows.empty:
                     continue
@@ -817,7 +1101,10 @@ def main():
             return float(np.median(pairs)) if pairs else 0.0
 
         def save_stats_results(tag, res_tuple):
-            """Save the 10-tuple returned by statistics(); guards None/empty.
+            """Save the 11-tuple returned by statistics(); guards None/empty.
+
+            The 11th element (unadj_df) holds sites tested WITHOUT protein
+            adjustment and is saved to a separate *_not_protein_adjusted.csv.
 
             The design matrix is intentionally NOT saved: it is fully
             determined by the grouping file and the contrast definitions, and
@@ -825,12 +1112,22 @@ def main():
             """
             (stats_df_res, expr_all, expr_corrected, df_site,
              weights_df, design, noagg, perm_df,
-             perm_pvals_df, spikein_df) = res_tuple
-            if stats_df_res is None or stats_df_res.empty:
+             perm_pvals_df, spikein_df, unadj_df) = res_tuple
+            if (stats_df_res is None or stats_df_res.empty) and \
+                    (unadj_df is None or unadj_df.empty):
                 logger.warning(f"No testable sites for '{tag}' - nothing to save.")
                 return False
-            stats_df_res.to_csv(os.path.join(output_dir, f"final_stat_result_{method}_{tag}.csv"),
-                                index=False)
+            if stats_df_res is not None and not stats_df_res.empty:
+                stats_df_res.to_csv(os.path.join(output_dir, f"final_stat_result_{method}_{tag}.csv"),
+                                    index=False)
+            if unadj_df is not None and not unadj_df.empty:
+                unadj_path = os.path.join(
+                    output_dir, f"final_stat_result_{method}_{tag}_not_protein_adjusted.csv")
+                unadj_df.to_csv(unadj_path, index=False)
+                logger.info(f"{len(unadj_df)} site-contrast rows WITHOUT protein adjustment "
+                            f"(no reference peptides) saved separately to "
+                            f"{os.path.basename(unadj_path)}; do not mix them with "
+                            f"protein-adjusted hits when applying MAD-FC/p-value cutoffs.")
             expr_corrected.to_csv(os.path.join(output_dir, f"expr_all_corrected_{method}_{tag}.csv"))
             expr_all.to_csv(os.path.join(output_dir, f"expr_all_{method}_{tag}.csv"))
             df_site.to_csv(os.path.join(output_dir, f"final_annot_result_{method}_{tag}.csv"),
@@ -890,7 +1187,9 @@ def main():
             common_mod = []
 
             for mod in mods:
-                mod_mask = stats_df['Modification'] == mod
+                # exact match on the modification TYPE (object dtype: NaN
+                # compares False), family grouping per the mod_type series
+                mod_mask = (mod_type == mod)
                 stats_mod = stats_df[mod_mask | ref_mask_all]
                 sites_mod = stats_df[mod_mask]
                 num_sites_mod = sites_mod[['id_prot', 'position_in_protein']].drop_duplicates().shape[0]
@@ -927,7 +1226,9 @@ def main():
             if common_mod:
                 logger.info(f"Pooling {len(common_mod)} rare modifications "
                             f"(no EB moderation): {common_mod}")
-                pool_mask = stats_df['Modification'].isin(common_mod) | ref_mask_all
+                # common_mod holds modification TYPES: match via mod_type,
+                # not the raw Modification column (entries may carry '@AA')
+                pool_mask = mod_type.isin(common_mod) | ref_mask_all
                 common_df = stats_df[pool_mask].reset_index(drop=True)
                 n_common_sites = (common_df.loc[common_df['Modification'] != 'reference',
                                                 ['Modification', 'id_prot', 'position_in_protein']]
@@ -951,10 +1252,12 @@ def main():
 
         # --- annotation of results against the databases ---
         # iPTMnet/dbPTM site annotation was already done before the
-        # statistics (columns in_iPTM, perhapse_*, in_dbPTM, ... in
-        # stats_df); SIGNOR annotation is performed here (after the
-        # statistics, which it does not affect) and is likewise added to
-        # stats_df; then the final file is saved.
+        # statistics on ALL identified sites (db_annotation_input: the full
+        # catalogue + stats_df; columns in_iPTM, perhapse_*, in_dbPTM, ...
+        # merged into stats_df); SIGNOR annotation is performed here (after
+        # the statistics, which it does not affect) on the same full site
+        # set and is likewise added to stats_df; then the final file is
+        # saved.
         if (db_annotation or dbptm_annotation or signor_annotation) and not is_phospho_experiment:
             try:
                 logger.info("Saving db annotation results.")
@@ -966,27 +1269,36 @@ def main():
                     # list (without downloading the whole database), typed
                     # matching by PTM class and position.
                     # Cache: signor_sites.csv + signor_edges.csv
-                    # (reset with --recalc_results).
+                    # (reused while it covers the current catalogue;
+                    # reset with --recalc_results).
                     if signor_annotation:
+                        # positions may have been rescued by iPTMnet — make
+                        # sure the input includes the current stats_df sites
+                        db_annotation_input = build_db_annotation_input()
                         signor_sites_path = os.path.join(output_dir, 'signor_sites.csv')
                         signor_edges_path = os.path.join(output_dir, 'signor_edges.csv')
                         sres = None
                         if (os.path.isfile(signor_sites_path)
                                 and os.path.isfile(signor_edges_path)
                                 and not args.recalc_results):
-                            logger.info(f"Loading cached SIGNOR annotation from {signor_sites_path}")
                             try:
-                                sres = (pd.read_csv(signor_sites_path,
-                                                    dtype={'signor_regulations': 'string',
-                                                           'signor_regulators': 'string',
-                                                           'signor_pmids': 'string'}),
-                                        pd.read_csv(signor_edges_path))
+                                sres_cached = (pd.read_csv(signor_sites_path,
+                                                           dtype={'signor_regulations': 'string',
+                                                                  'signor_regulators': 'string',
+                                                                  'signor_pmids': 'string'}),
+                                               pd.read_csv(signor_edges_path))
+                                if _db_cache_covers(sres_cached[0], db_annotation_input):
+                                    logger.info(f"Loading cached SIGNOR annotation from {signor_sites_path}")
+                                    sres = sres_cached
+                                else:
+                                    logger.info("Cached SIGNOR annotation does not cover "
+                                                "the current catalogue — re-annotating all sites.")
                             except (OSError, pd.errors.ParserError) as e:
                                 logger.warning(f"Could not read cached SIGNOR files ({e}); re-fetching.")
                                 sres = None
                         if sres is None:
                             sres = safe_execute(logger, "SIGNOR site annotation",
-                                                annotate_sites_with_signor, stats_df,
+                                                annotate_sites_with_signor, db_annotation_input,
                                                 organism=signor_organism,
                                                 max_workers=signor_max_workers,
                                                 output_dir=output_dir)

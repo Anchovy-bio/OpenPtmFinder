@@ -50,11 +50,13 @@ import requests
 from bs4 import BeautifulSoup
 
 try:  # package import
-    from .ptm_annotation import normalize_mod
-    from .dbconnect import apply_idmap, resolve_unmapped_ids
+    from .ptm_annotation import normalize_mod, classes_compatible
+    from .dbconnect import (apply_idmap, resolve_unmapped_ids,
+                            _request_with_retry)
 except ImportError:  # standalone usage
-    from ptm_annotation import normalize_mod
-    from dbconnect import apply_idmap, resolve_unmapped_ids
+    from ptm_annotation import normalize_mod, classes_compatible, site_mod_labels
+    from dbconnect import (apply_idmap, resolve_unmapped_ids,
+                           _request_with_retry)
 
 logger = logging.getLogger(__name__)
 
@@ -109,6 +111,16 @@ DBPTM_TYPE_MAPPING = {
     'carboxylation': 'Carboxylation',
     'disulfide bond': 'Disulfide bond',
     'gpi-anchor': 'GPI-anchor',
+    # --- extensions ------------------------------------------------------
+    'o-glcnacylation': 'O-Glycosylation',
+    'gamma-carboxyglutamic acid': 'Carboxylation',
+    's-nitrosation': 'S-Nitrosylation',
+    'propionylation': 'Propionylation',
+    '2-hydroxyisobutyrylation': '2-Hydroxyisobutyrylation',
+    'deamidation': 'Deamidation',
+    'benzoylation': 'Benzoylation',
+    'cholesterol modification': 'Cholesterol modification',
+    'glycosylphosphatidylinositol anchor': 'GPI-anchor',
 }
 
 
@@ -144,18 +156,19 @@ def load_fasta_entry_names(fasta_file: str) -> dict:
     return mapping
 
 
-def search_dbptm_entry_name(accession: str, session: requests.Session):
+def search_dbptm_entry_name(accession: str, session: requests.Session,
+                            retries: int = 3):
     """Resolve a UniProt accession to a dbPTM entry name via the dbPTM
-    'search by database ID' endpoint (db_type=ac). Returns None if not found."""
-    try:
-        r = session.post(DBPTM_SEARCH_URL,
-                         params={'search_type': 'db_id'},
-                         data={'db_type': 'ac', 'db_value': accession},
-                         timeout=30)
-        r.raise_for_status()
-    except requests.exceptions.RequestException as e:
-        logger.warning(f"dbPTM db_id search failed for {accession}: {e}")
-        return None
+    'search by database ID' endpoint (db_type=ac).
+
+    Returns None ONLY if the search answered successfully but carries no
+    row for the accession. A persistent server/network failure raises
+    requests.exceptions.RequestException so the caller can count it as a
+    failure instead of a genuine 'not found'."""
+    r = _request_with_retry("POST", DBPTM_SEARCH_URL, session=session,
+                            retries=retries, timeout=30,
+                            params={'search_type': 'db_id'},
+                            data={'db_type': 'ac', 'db_value': accession})
 
     soup = BeautifulSoup(r.text, 'html.parser')
     for table in soup.find_all('table'):
@@ -218,27 +231,24 @@ def _parse_exp_table(html: str) -> pd.DataFrame:
 
 
 def fetch_dbptm_protein(entry_name: str, session: requests.Session,
-                        retries: int = 1, timeout: int = 60):
+                        retries: int = 3, timeout: int = 60):
     """Fetch and parse the dbPTM info page of one protein (entry name).
-    Returns a DataFrame or None (no record / fetch failed)."""
+
+    Returns a DataFrame, or None ONLY for a genuine miss (dbPTM answered
+    successfully but has no record / no experimental sites for the entry).
+    A persistent server/network failure raises
+    requests.exceptions.RequestException so the caller can tell an outage
+    apart from a real negative."""
     url = f"{DBPTM_INFO_URL}?id={entry_name}"
-    for attempt in range(retries + 1):
-        try:
-            r = session.get(url, timeout=timeout)
-            r.raise_for_status()
-            if 'no any information' in r.text:
-                return None
-            df = _parse_exp_table(r.text)
-            if df.empty:
-                return None
-            df['entry_name'] = entry_name
-            return df
-        except requests.exceptions.RequestException as e:
-            if attempt >= retries:
-                logger.warning(f"dbPTM fetch failed for {entry_name}: {e}")
-                return None
-            time.sleep(2 * (attempt + 1))
-    return None
+    r = _request_with_retry("GET", url, session=session,
+                            retries=retries, timeout=timeout)
+    if 'no any information' in r.text:
+        return None
+    df = _parse_exp_table(r.text)
+    if df.empty:
+        return None
+    df['entry_name'] = entry_name
+    return df
 
 
 # ---------------------------------------------------------------------------
@@ -259,6 +269,13 @@ def fetch_dbptm_long(protein_ids, fasta_file: str, max_workers: int = 10,
 
     Returns a long DataFrame: id_prot, dbptm_position (int), dbptm_type,
     dbptm_norm, dbptm_peptide, dbptm_pmid.
+
+    Raises RuntimeError when NO protein could be fetched and at least one
+    failure occurred — an all-failure result must never reach the caller as
+    an empty table, because the caller would cache it as a fake
+    all-negative annotation. A genuine all-miss (dbPTM answered every query
+    successfully, but knows none of the proteins) still returns an empty
+    DataFrame.
     """
     cols = ['id_prot', 'dbptm_position', 'dbptm_type', 'dbptm_norm',
             'dbptm_peptide', 'dbptm_pmid']
@@ -292,6 +309,7 @@ def fetch_dbptm_long(protein_ids, fasta_file: str, max_workers: int = 10,
     session = requests.Session()
     session.headers.update({
         'User-Agent': 'OpenPtmFinder dbPTM annotation (academic research use)'})
+    failed = []  # proteins lost to server/network failures (NOT genuine misses)
     try:
         if missing:
             with ThreadPoolExecutor(max_workers=max_workers) as executor:
@@ -302,12 +320,14 @@ def fetch_dbptm_long(protein_ids, fasta_file: str, max_workers: int = 10,
                     try:
                         entry = future.result()
                     except Exception as e:
+                        # persistent search failure — NOT a genuine 'not found'
+                        failed.append(p)
                         logger.warning(f"dbPTM entry-name search failed for {p}: {e}")
                         continue
                     if entry:
                         id2entry[p] = entry
 
-        unresolved = [p for p in ids if p not in id2entry]
+        unresolved = [p for p in ids if p not in id2entry and p not in failed]
         if unresolved:
             logger.info(f"dbPTM: no entry name for {len(unresolved)} proteins "
                         f"(skipped): {unresolved[:10]}{'...' if len(unresolved) > 10 else ''}")
@@ -325,7 +345,9 @@ def fetch_dbptm_long(protein_ids, fasta_file: str, max_workers: int = 10,
                 try:
                     df = future.result()
                 except Exception as e:
-                    logger.warning(f"dbPTM parse failed for {entry}: {e}")
+                    # persistent page-fetch failure — NOT a genuine 'no sites'
+                    failed.extend(entry2ids[entry])
+                    logger.warning(f"dbPTM page fetch failed for {entry}: {e}")
                     continue
                 if df is None or df.empty:
                     continue
@@ -336,17 +358,26 @@ def fetch_dbptm_long(protein_ids, fasta_file: str, max_workers: int = 10,
 
         # --- retry misses through the shared UniProt ID-mapping cache -----
         # Only proteins searched with their OWN accession are candidates
-        # (already-remapped misses would fail again identically).
+        # (already-remapped misses would fail again identically); proteins
+        # lost to network/server failures are excluded — remapping would not
+        # have helped them and they must not be cached as negatives.
         covered = set()
         for sub in df_list:
             covered.update(sub['id_prot'].unique())
         retry_src = [p for p in ids
-                     if p not in covered and search_acc[p] == native[p]]
+                     if p not in covered and p not in failed
+                     and search_acc[p] == native[p]]
         if retry_src:
             acc2orig = {}
             for p in retry_src:
                 acc2orig.setdefault(native[p], []).append(p)
-            mapping = resolve_unmapped_ids(sorted(acc2orig), output_dir)
+            try:
+                mapping = resolve_unmapped_ids(sorted(acc2orig), output_dir)
+            except RuntimeError as e:
+                logger.warning(f"{e}; proteins without dbPTM data are left "
+                               f"unannotated this run (not cached as "
+                               f"unmappable).")
+                mapping = None
             if mapping:
                 logger.info(f"dbPTM: UniProt ID mapping resolved {len(mapping)} "
                             f"of {len(acc2orig)} proteins without dbPTM data: "
@@ -361,6 +392,7 @@ def fetch_dbptm_long(protein_ids, fasta_file: str, max_workers: int = 10,
                         try:
                             entry = future.result()
                         except Exception as e:
+                            failed.extend(acc2orig[old])
                             logger.warning(f"dbPTM entry-name search failed for "
                                            f"{mapping[old]}: {e}")
                             continue
@@ -375,7 +407,9 @@ def fetch_dbptm_long(protein_ids, fasta_file: str, max_workers: int = 10,
                             try:
                                 df = future.result()
                             except Exception as e:
-                                logger.warning(f"dbPTM parse failed for {entry}: {e}")
+                                failed.extend(p for old in retry_entries[entry]
+                                              for p in acc2orig[old])
+                                logger.warning(f"dbPTM page fetch failed for {entry}: {e}")
                                 continue
                             if df is None or df.empty:
                                 continue
@@ -388,8 +422,22 @@ def fetch_dbptm_long(protein_ids, fasta_file: str, max_workers: int = 10,
         session.close()
 
     if not df_list:
+        if failed:
+            # Everything we got back is a failure, not a genuine 'no data':
+            # caching an all-negative annotation now would be wrong, and the
+            # cache-coverage check would happily reuse it next run.
+            raise RuntimeError(
+                f"dbPTM returned no data: all {len(failed)} failed protein "
+                f"queries ended with server/network errors. No annotation "
+                f"was cached; retry the run later.")
         logger.warning("No data fetched from dbPTM.")
         return pd.DataFrame(columns=cols)
+
+    if failed:
+        logger.warning(f"dbPTM: {len(failed)} proteins could not be fetched "
+                       f"due to server/network errors and are left "
+                       f"unannotated this run; rerun with --recalc_results "
+                       f"to retry them.")
 
     out = pd.concat(df_list, ignore_index=True)
     out['dbptm_norm'] = out['dbptm_type'].map(normalize_dbptm_type)
@@ -436,12 +484,14 @@ def _match_dbptm(sites: pd.DataFrame, dbptm: pd.DataFrame, window: int) -> pd.Da
         pm = exact_any['dbptm_pmids'].replace('', None)
         sites.loc[rows, 'dbptm_pmids'] = pm.to_numpy()
 
-    # --- typed matching (same class only) ---
+    # --- typed matching (same class only; a generic db-side 'Glycosylation'
+    # also annotates O-/N-/C-glycosylation sites — see classes_compatible) ---
     left = sites[['id_prot', 'position_in_protein', 'norm_mod']].copy()
     left['site_row'] = sites.index
     m = left.merge(dbptm[['id_prot', 'dbptm_position', 'dbptm_type', 'dbptm_norm']],
                    on='id_prot', how='inner')
-    m = m[m['norm_mod'] == m['dbptm_norm']]
+    m = m[[classes_compatible(d, s)
+           for d, s in zip(m['dbptm_norm'], m['norm_mod'])]]
     if m.empty:
         return sites
 
@@ -486,7 +536,9 @@ def annotate_sites_with_dbptm(psm_df: pd.DataFrame,
         raise KeyError(f"Required columns missing for dbPTM annotation: {missing}")
 
     mod_mask = psm_df[modification_col] != reference_label
-    sites = (psm_df.loc[mod_mask, keys + [modification_col]]
+    carry_cols = keys + [modification_col] + (
+        ['mod_AA'] if 'mod_AA' in psm_df.columns else [])
+    sites = (psm_df.loc[mod_mask, carry_cols]
              .dropna(subset=['position_in_protein'])
              .drop_duplicates(subset=keys)
              .reset_index(drop=True))
@@ -494,8 +546,8 @@ def annotate_sites_with_dbptm(psm_df: pd.DataFrame,
         logger.warning("No modified sites to annotate.")
         return pd.DataFrame()
 
-    sites['mods'] = sites[modification_col].astype(str).str.split('@').str[0]
-    sites['norm_mod'] = sites['mods'].map(normalize_mod)
+    sites['mods'], _mod_label = site_mod_labels(sites, modification_col)
+    sites['norm_mod'] = _mod_label.map(normalize_mod)
 
     protein_ids = sites['id_prot'].unique()
     logger.info(f"dbPTM annotation: {len(sites)} unique sites, "

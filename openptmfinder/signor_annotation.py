@@ -61,11 +61,13 @@ import pandas as pd
 import requests
 
 try:  # package import
-    from .ptm_annotation import normalize_mod
-    from .dbconnect import apply_idmap, resolve_unmapped_ids
+    from .ptm_annotation import normalize_mod, classes_compatible, site_mod_labels
+    from .dbconnect import (apply_idmap, resolve_unmapped_ids,
+                            _request_with_retry)
 except ImportError:  # standalone usage
-    from ptm_annotation import normalize_mod
-    from dbconnect import apply_idmap, resolve_unmapped_ids
+    from ptm_annotation import normalize_mod, classes_compatible
+    from dbconnect import (apply_idmap, resolve_unmapped_ids,
+                           _request_with_retry)
 
 logger = logging.getLogger(__name__)
 
@@ -124,6 +126,17 @@ SIGNOR_MECHANISM_MAP = {
     'hydroxylation': 'Hydroxylation',
     'adp-ribosylation': 'ADP-ribosylation',
     'carboxylation': 'Carboxylation',
+    # --- extensions ------------------------------------------------------
+    'sulfation': 'Sulfation',
+    'citrullination': 'Citrullination',
+    'nitration': 'Nitration',
+    'glutathionylation': 'Glutathionylation',
+    'glycation': 'Glycation',
+    'geranylgeranylation': 'Geranylgeranylation',
+    'crotonylation': 'Crotonylation',
+    'succinylation': 'Succinylation',
+    'lactylation': 'Lactylation',
+    'formylation': 'Formylation',
 }
 
 # Mechanisms that REMOVE a modification (effect then refers to the
@@ -133,21 +146,9 @@ SIGNOR_DEMOD_MECHANISMS = {
     'desumoylation', 'deneddylation', 'deglycosylation', 'depalmitoylation',
 }
 
-# A SIGNOR 'glycosylation' record does not specify the linkage; let it match
-# any glycosylation site class from normalize_mod.
-_CLASS_EQUIV = {
-    'Glycosylation': {'Glycosylation', 'O-Glycosylation', 'N-Glycosylation',
-                      'C-Glycosylation'},
-}
-
-
-def classes_compatible(signor_class, site_class):
-    """True if a SIGNOR PTM class may annotate a site of the given class."""
-    if not signor_class or not site_class:
-        return False
-    if signor_class == site_class:
-        return True
-    return site_class in _CLASS_EQUIV.get(signor_class, set())
+# A SIGNOR 'glycosylation' record does not specify the linkage; the shared
+# classes_compatible (ptm_annotation) lets it match any glycosylation site
+# class from normalize_mod. Re-exported so existing imports keep working.
 
 
 def normalize_effect(effect_raw):
@@ -179,6 +180,10 @@ _MECH_ABBR = {
     'oxidation': 'ox', 'hydroxylation': 'OH',
     'adp-ribosylation': 'ADPr', 'myristoylation': 'myr',
     'farnesylation': 'farn', 'carboxylation': 'carb',
+    'sulfation': 'sulf', 'citrullination': 'citru', 'nitration': 'nitr',
+    'glutathionylation': 'glut', 'glycation': 'glycat',
+    'geranylgeranylation': 'gerger', 'crotonylation': 'crot',
+    'succinylation': 'succ', 'lactylation': 'lact', 'formylation': 'form',
 }
 
 _RESIDUE_RE = re.compile(r'([A-Za-z]{3})[^0-9]{0,3}(\d+)')
@@ -208,42 +213,51 @@ def parse_residue(residue_str):
 # ---------------------------------------------------------------------------
 
 def fetch_signor_protein(uniprot_id: str, session: requests.Session,
-                         organism: int = 9606, retries: int = 2,
+                         organism: int = 9606, retries: int = 3,
                          timeout: int = 60):
     """Fetch all curated interactions of one protein from SIGNOR.
-    Returns a list of raw TSV rows (lists of 29 strings) or None."""
+
+    Returns a list of raw TSV rows (lists of 29 strings), or None ONLY for
+    a genuine miss (SIGNOR answered successfully but has no interactions
+    for the protein). A persistent server/network failure — including a
+    repeatedly truncated response body — raises
+    requests.exceptions.RequestException so the caller can tell an outage
+    apart from a real negative."""
     params = {'organism': organism, 'id': uniprot_id}
     for attempt in range(retries + 1):
-        try:
-            r = session.get(SIGNOR_API_URL, params=params, timeout=timeout)
-            r.raise_for_status()
-            rows = [line.split('\t')
-                    for line in r.text.splitlines() if line.strip()]
-            # Data rows carry a trailing empty field (trailing tab), i.e.
-            # len(SIGNOR_COLUMNS)+1 fields; accept and trim to the header.
-            rows = [row[:len(SIGNOR_COLUMNS)] for row in rows
-                    if len(row) >= len(SIGNOR_COLUMNS)]
-            # The server occasionally drops the connection mid-body: the
-            # response is then truncated and no complete rows survive —
-            # treat that as a retryable failure, not as "no interactions".
-            if not rows and len(r.text) > 2000 and attempt < retries:
+        r = _request_with_retry("GET", SIGNOR_API_URL, session=session,
+                                retries=retries, timeout=timeout,
+                                params=params)
+        rows = [line.split('\t')
+                for line in r.text.splitlines() if line.strip()]
+        # Data rows carry a trailing empty field (trailing tab), i.e.
+        # len(SIGNOR_COLUMNS)+1 fields; accept and trim to the header.
+        rows = [row[:len(SIGNOR_COLUMNS)] for row in rows
+                if len(row) >= len(SIGNOR_COLUMNS)]
+        # The server occasionally drops the connection mid-body: the
+        # response is then truncated and no complete rows survive —
+        # treat that as a retryable failure, not as "no interactions".
+        if not rows and len(r.text) > 2000:
+            if attempt < retries:
                 time.sleep(2 * (attempt + 1))
                 continue
-            return rows if rows else None
-        except requests.exceptions.RequestException as e:
-            if attempt >= retries:
-                logger.warning(f"SIGNOR fetch failed for {uniprot_id}: {e}")
-                return None
-            time.sleep(2 * (attempt + 1))
+            raise requests.exceptions.ChunkedEncodingError(
+                f"SIGNOR response for {uniprot_id} is truncated "
+                f"({len(r.text)} bytes, no complete rows)")
+        return rows if rows else None
     return None
 
 
 def _fetch_signor_parallel(query_ids, session, organism, max_workers):
     """Query SIGNOR for each id in parallel.
 
-    Returns ({query_id: raw TSV rows}, [query ids without data]).
+    Returns ({query_id: raw TSV rows}, [genuine misses], [failed ids]).
+    'Failed' means the request itself could not be completed (server or
+    network error) — unlike a genuine miss it must not be treated as
+    'SIGNOR has no data for this protein'.
     """
     fetched = {}
+    failed = []
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
         futures = {executor.submit(fetch_signor_protein, pid, session,
                                    organism=organism): pid
@@ -255,14 +269,16 @@ def _fetch_signor_parallel(query_ids, session, organism, max_workers):
                 rows = future.result()
             except Exception as e:
                 logger.warning(f"SIGNOR fetch failed for {pid}: {e}")
-                rows = None
+                failed.append(pid)
+                done += 1
+                continue
             if rows:
                 fetched[pid] = rows
             done += 1
             if done % 50 == 0:
                 logger.info(f"SIGNOR: fetched {done}/{len(query_ids)} proteins")
-    missing = [p for p in query_ids if p not in fetched]
-    return fetched, missing
+    missing = [p for p in query_ids if p not in fetched and p not in failed]
+    return fetched, missing, failed
 
 
 def fetch_signor_edges(protein_ids, organism: int = 9606,
@@ -286,6 +302,13 @@ def fetch_signor_edges(protein_ids, organism: int = 9606,
       mod_action ('add'/'remove'/None), residue ('Ser315'), position (Int64),
       sequence, tax_id, pmid, direct (bool), score (float),
       signor_id, sentence
+
+    Raises RuntimeError when NO protein could be fetched and at least one
+    failure occurred — an all-failure result must never reach the caller as
+    an empty table, because the caller would cache it as a fake
+    all-negative annotation. A genuine all-miss (SIGNOR answered every
+    query successfully, but knows none of the proteins) still returns an
+    empty DataFrame.
     """
     cols = ['entitya', 'typea', 'ida', 'entityb', 'typeb', 'idb',
             'effect_raw', 'effect', 'mechanism', 'ptm_class', 'mod_action',
@@ -310,25 +333,38 @@ def fetch_signor_edges(protein_ids, organism: int = 9606,
     session = requests.Session()
     session.headers.update({
         'User-Agent': 'OpenPtmFinder SIGNOR annotation (academic research use)'})
+    all_failed = []
     try:
         query_ids = sorted(set(query_plan.values()))
-        fetched, missing = _fetch_signor_parallel(query_ids, session,
-                                                  organism, max_workers)
+        fetched, missing, failed = _fetch_signor_parallel(query_ids, session,
+                                                          organism, max_workers)
+        all_failed.extend(failed)
         for rows in fetched.values():
             all_rows.extend(rows)
 
         # Only proteins queried with their OWN accession are candidates for
-        # remapping (already-remapped misses would fail again identically).
+        # remapping (already-remapped misses would fail again identically);
+        # proteins lost to network/server failures are excluded — remapping
+        # would not have helped them and they must not be cached as negatives.
         missing = set(missing)
         retry_src = [b for b, q in query_plan.items() if q in missing and q == b]
         if retry_src:
-            mapping = resolve_unmapped_ids(sorted(retry_src), output_dir)
+            try:
+                # raises RuntimeError if the UniProt API is unreachable —
+                # nothing is cached in that case
+                mapping = resolve_unmapped_ids(sorted(retry_src), output_dir)
+            except RuntimeError as e:
+                logger.warning(f"{e}; proteins without SIGNOR data are left "
+                               f"unannotated this run (not cached as "
+                               f"unmappable).")
+                mapping = None
             if mapping:
                 logger.info(f"SIGNOR: UniProt ID mapping resolved {len(mapping)} "
                             f"of {len(retry_src)} proteins without SIGNOR data: "
                             f"{mapping}")
-                refetched, still = _fetch_signor_parallel(
+                refetched, still, still_failed = _fetch_signor_parallel(
                     sorted(set(mapping.values())), session, organism, max_workers)
+                all_failed.extend(still_failed)
                 for q, rows in refetched.items():
                     all_rows.extend(rows)
                 for old, new in mapping.items():
@@ -345,8 +381,22 @@ def fetch_signor_edges(protein_ids, organism: int = 9606,
         session.close()
 
     if not all_rows:
+        if all_failed:
+            # Everything we got back is a failure, not a genuine 'no data':
+            # caching an all-negative annotation now would be wrong, and the
+            # cache-coverage check would happily reuse it next run.
+            raise RuntimeError(
+                f"SIGNOR returned no data: all {len(all_failed)} failed "
+                f"protein queries ended with server/network errors. No "
+                f"annotation was cached; retry the run later.")
         logger.warning("No data fetched from SIGNOR.")
         return pd.DataFrame(columns=cols)
+
+    if all_failed:
+        logger.warning(f"SIGNOR: {len(all_failed)} proteins could not be "
+                       f"fetched due to server/network errors and are left "
+                       f"unannotated this run; rerun with --recalc_results "
+                       f"to retry them.")
 
     raw = pd.DataFrame(all_rows, columns=SIGNOR_COLUMNS)
 
@@ -523,7 +573,9 @@ def annotate_sites_with_signor(psm_df: pd.DataFrame,
         raise KeyError(f"Required columns missing for SIGNOR annotation: {missing}")
 
     mod_mask = psm_df[modification_col] != reference_label
-    sites = (psm_df.loc[mod_mask, keys + [modification_col]]
+    carry_cols = keys + [modification_col] + (
+        ['mod_AA'] if 'mod_AA' in psm_df.columns else [])
+    sites = (psm_df.loc[mod_mask, carry_cols]
              .dropna(subset=['position_in_protein'])
              .drop_duplicates(subset=keys)
              .reset_index(drop=True))
@@ -531,8 +583,8 @@ def annotate_sites_with_signor(psm_df: pd.DataFrame,
         logger.warning("No modified sites to annotate with SIGNOR.")
         return pd.DataFrame(), pd.DataFrame()
 
-    sites['mods'] = sites[modification_col].astype(str).str.split('@').str[0]
-    sites['norm_mod'] = sites['mods'].map(normalize_mod)
+    sites['mods'], _mod_label = site_mod_labels(sites, modification_col)
+    sites['norm_mod'] = _mod_label.map(normalize_mod)
     sites['id_prot_base'] = sites['id_prot'].map(_base_accession)
 
     protein_ids = sites['id_prot'].unique()
