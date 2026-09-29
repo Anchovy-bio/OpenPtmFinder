@@ -102,21 +102,50 @@ def _tag_from_path(path: str, prefix: str) -> str:
 
 def _parse_stat_results(df: pd.DataFrame) -> pd.DataFrame:
     """Robust site parsing: split from the right so modification names or
-    peptide sequences containing '_' do not corrupt the protein id."""
+    peptide sequences containing '_' do not corrupt the protein id.
+
+    Site formats by branch:
+      - whole-proteome aggregate:  "Mod_protein_pos"   (3 parts)
+      - phospho aggregate:         "protein_pos"       (2 parts, numeric tail)
+      - median (both designs):     "protein_peptide"   (non-numeric tail)
+    """
     out = df
     parts = out["site"].astype(str).str.rsplit("_", n=2, expand=True)
-    if parts.shape[1] == 3:                      # aggregate: Mod_protein_pos
-        out["modification"] = parts[0]
-        out["protein"] = parts[1]
-        out["position"] = pd.to_numeric(parts[2], errors="coerce")
-    elif parts.shape[1] == 2:                    # median: protein_peptide
-        out["modification"] = np.nan
+    out["modification"] = pd.Series(np.nan, index=out.index, dtype="object")
+    out["protein"] = out["site"]
+    out["position"] = np.nan
+    if parts.shape[1] == 3:
+        # Rows with three fields: aggregate whole-proteome "Mod_protein_pos".
+        pos = pd.to_numeric(parts[2], errors="coerce")
+        is_agg = pos.notna()
+        out.loc[is_agg, "modification"] = parts.loc[is_agg, 0]
+        out.loc[is_agg, "protein"] = parts.loc[is_agg, 1]
+        out.loc[is_agg, "position"] = pos[is_agg]
+        # Rows that yielded only two fields (right-padded with None):
+        # phospho aggregate "protein_pos" (numeric) or median
+        # "protein_peptide" (no position available).
+        rest = ~is_agg & parts[1].notna()
+        pos2 = pd.to_numeric(parts[1], errors="coerce")
+        is_site = rest & pos2.notna()
+        out.loc[is_site, "protein"] = parts.loc[is_site, 0]
+        out.loc[is_site, "position"] = pos2[is_site]
+        is_med = rest & pos2.isna()
+        out.loc[is_med, "protein"] = parts.loc[is_med, 0]
+    elif parts.shape[1] == 2:
+        # protein_<tail>: a numeric tail is a protein position (phospho
+        # aggregate); otherwise the tail is a peptide sequence (median
+        # branch) and the position is genuinely unavailable.
         out["protein"] = parts[0]
-        out["position"] = np.nan
-    else:
-        out["modification"] = np.nan
-        out["protein"] = out["site"]
-        out["position"] = np.nan
+        pos = pd.to_numeric(parts[1], errors="coerce")
+        is_site = pos.notna()
+        out.loc[is_site, "position"] = pos[is_site]
+    # Branches whose site key carries no modification label (phospho
+    # aggregate, median): use the file's modification family as the label,
+    # so per-modification report sections are not left empty.
+    if "mod_family" in out.columns:
+        fam = out["mod_family"].astype(str).str.replace(
+            r" \(no protein adj\.\)$", "", regex=True)
+        out["modification"] = out["modification"].fillna(fam)
     return out
 
 
@@ -1055,9 +1084,16 @@ def spikein_figure(spk: pd.DataFrame):
     """Spike-in sensitivity: recovery rate (TPR) and false positives vs the
     spiked |log2FC|. Points/lines are means over replicates, error bars span
     the replicate range. Shows that the procedure actually recovers signal of
-    the declared size while keeping false positives low."""
+    the declared size while keeping false positives low.
+
+    Two recovery curves are drawn per label: the FC-gated TPR (solid) using
+    the adaptive per-effect threshold, and the p-value-only TPR (dashed,
+    column 'tpr_pval' when present) with the FC gate removed. The gap between
+    the curves isolates the loss caused by the fold-change filter from the
+    loss caused by limited statistical power."""
     if spk.empty or "tpr" not in spk.columns or "effect_size" not in spk.columns:
         return None
+    has_pval = "tpr_pval" in spk.columns
     d = spk.copy()
     d["label"] = (d["mod_family"].astype(str) + ": " + d["contrast"].astype(str)
                   if "mod_family" in d.columns and "contrast" in d.columns
@@ -1089,6 +1125,16 @@ def spikein_figure(spk: pd.DataFrame):
             hovertemplate="%{text}<br>|log2FC|=%{x:g}<br>TPR=%{y:.2f}"
                           "<extra></extra>", text=[lab] * len(eff)),
             row=1, col=1)
+        if has_pval:
+            tpr_p_mean = g["tpr_pval"].mean().to_numpy()
+            fig.add_trace(go.Scatter(
+                x=eff, y=tpr_p_mean, mode="lines+markers",
+                name=f"{lab} (p-value only)",
+                legendgroup=lab, showlegend=True,
+                line=dict(color=color, dash="dash"),
+                hovertemplate="%{text}<br>|log2FC|=%{x:g}<br>TPR(p-only)=%{y:.2f}"
+                              "<extra></extra>", text=[lab] * len(eff)),
+                row=1, col=1)
         fig.add_trace(go.Scatter(
             x=eff, y=fp_mean, mode="lines+markers", name=lab,
             legendgroup=lab, showlegend=False,

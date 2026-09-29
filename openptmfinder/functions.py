@@ -1233,6 +1233,91 @@ def _parse_channel_cell(x) -> List[str]:
     return [str(x).strip()]
 
 
+# Canonical reporter-ion order of the TMT plexes. Sage numbers its
+# tmt_1..tmt_N intensity columns in exactly this order, so a reporter mass
+# label from the grouping file ('126', '127N', ...) can be translated to the
+# ordinal when the intensity columns are Sage-style ordinals.
+_TMT_PLEX_ORDERS = {
+    2:  ['126', '127'],
+    6:  ['126', '127', '128', '129', '130', '131'],
+    10: ['126', '127N', '127C', '128N', '128C', '129N', '129C', '130N', '130C',
+         '131'],
+    11: ['126', '127N', '127C', '128N', '128C', '129N', '129C', '130N', '130C',
+         '131N', '131C'],
+    16: ['126', '127N', '127C', '128N', '128C', '129N', '129C', '130N', '130C',
+         '131N', '131C', '132N', '132C', '133N', '133C', '134N'],
+    18: ['126', '127N', '127C', '128N', '128C', '129N', '129C', '130N', '130C',
+         '131N', '131C', '132N', '132C', '133N', '133C', '134N', '134C', '135N'],
+}
+
+
+def normalize_tmt_token(token) -> str:
+    """Canonical form of a channel token from the grouping file: quotes,
+    whitespace, a '.0' float tail and a 'TMT' prefix are stripped, the
+    N/C suffix is uppercased ('127n' -> '127N')."""
+    t = str(token).strip().strip("'\"")
+    t = re.sub(r'\.0$', '', t)
+    t = re.sub(r'(?i)^tmt[\s_\-]*', '', t)
+    return t.upper()
+
+
+def tmt_label_ordinal_map(channel_tokens: Sequence[str]) -> Optional[dict]:
+    """If the channel tokens are Sage-style ordinals '1'..'N', return
+    {reporter mass label: ordinal} for the canonical plex order; else None.
+
+    The sorted-integers check disambiguates all-digit label sets (a TMT6plex
+    MSFragger run has channels literally named '126'..'131', which must NOT
+    be treated as ordinals).
+    """
+    toks = [str(t).strip() for t in channel_tokens]
+    if not toks or not all(re.fullmatch(r'\d+', t) for t in toks):
+        return None
+    n = len(set(toks))
+    order = _TMT_PLEX_ORDERS.get(n)
+    if order is None or sorted(int(t) for t in set(toks)) != list(range(1, n + 1)):
+        return None
+    return {lbl: str(i + 1) for i, lbl in enumerate(order)}
+
+
+def _hashable_cell(v):
+    """Convert an unhashable cell value into a hashable equivalent."""
+    if isinstance(v, (list, tuple, set, frozenset)):
+        return tuple(_hashable_cell(x) for x in v)
+    if isinstance(v, np.ndarray):
+        return tuple(_hashable_cell(x) for x in v.tolist())
+    if isinstance(v, dict):
+        return tuple(sorted((k, _hashable_cell(x)) for k, x in v.items()))
+    try:
+        hash(v)
+    except TypeError:
+        return repr(v)
+    return v
+
+
+def drop_duplicates_list_safe(df: pd.DataFrame) -> pd.DataFrame:
+    """Full-frame drop_duplicates that tolerates unhashable cells.
+
+    The sample-annotation columns (TMT_group*, mix_channels) are stored as
+    Python lists; the pandas hashtable cannot hash them, so a plain
+    drop_duplicates() raises "TypeError: unhashable type: 'list'". The same
+    applies to numpy arrays, sets and dicts — all are converted to hashable
+    tuples for the duplicate key; the returned frame keeps the original
+    values.
+    """
+    if df.empty:
+        return df
+    try:
+        return df.drop_duplicates()
+    except TypeError:
+        pass
+    obj_cols = [c for c in df.columns if df[c].dtype == object]
+    if not obj_cols:
+        raise  # no object columns — the TypeError came from somewhere else
+    key = df.copy()
+    key[obj_cols] = key[obj_cols].apply(lambda col: col.map(_hashable_cell))
+    return df.loc[~key.duplicated()]
+
+
 def _raw_intensity_columns(df: pd.DataFrame, intensity_prefix: str, norm_suffix: str) -> List[str]:
     cols = []
     for c in df.columns:
@@ -1247,12 +1332,21 @@ def _raw_intensity_columns(df: pd.DataFrame, intensity_prefix: str, norm_suffix:
 
 def _map_to_raw_intensity(tokens: Sequence[str], intensity_cols: Sequence[str], intensity_prefix: str) -> List[str]:
     available = set(intensity_cols)
+    # Sage tmt.tsv channels are tmt_1..tmt_N (ordinals): reporter mass labels
+    # from the grouping file ('126', '127N', ...) are translated via the
+    # canonical plex order. Direct name matches always win, so an MSFragger
+    # run (intensity_126, ...) is unaffected.
+    label_to_ord = tmt_label_ordinal_map(
+        [str(c)[len(intensity_prefix):] for c in intensity_cols
+         if str(c).startswith(intensity_prefix)])
     mapped = []
     for tok in tokens:
-        s = str(tok).strip()
+        s = normalize_tmt_token(tok)
         if not s:
             continue
         candidates = [s, f"{intensity_prefix}{s}"]
+        if label_to_ord and s in label_to_ord:
+            candidates.append(f"{intensity_prefix}{label_to_ord[s]}")
         for cand in candidates:
             if cand in available:
                 mapped.append(cand)
@@ -1303,9 +1397,25 @@ def tmt_normalization(df: pd.DataFrame,
                       normalize_target: Literal["auto", "median", "gis"] = "auto",
                       type_experiment: str = "whole proteome",
                       return_suffix: str = "_norm",
-                      duplicate_spectrum: Optional[Sequence[str]] = None) -> pd.DataFrame:
+                      duplicate_spectrum: Optional[Sequence[str]] = None,
+                      gis_channel_center: bool = True) -> pd.DataFrame:
     """
     Log2-transform and normalize TMT reporter intensities.
+
+    Normalization modes (normalize_target):
+      - 'gis': per-PSM ratio to the plex's global-internal-standard (bridge)
+        channel — the standard for enrichment designs (phospho): corrects
+        per-spectrum ion-yield differences and aligns plexes without assuming
+        that most sites are unchanged between conditions. When
+        gis_channel_center=True (default), the ratios are additionally
+        median-centered per channel within each plex: the per-PSM bridge
+        ratio alone cannot cancel CONSTANT per-channel offsets (unequal
+        loading/labeling of the TMT channels), which would otherwise remain
+        as a systematic shift of every site in a contrast.
+      - 'median': within-plex robust median centering + cross-batch median
+        alignment (whole-proteome default; assumes most features unchanged).
+      - 'auto': 'gis' for phospho enrichment when bridge channels are
+        annotated (mix_channels), otherwise 'median'.
 
     Returns a copy of df with added `<intensity_*><return_suffix>` columns.
     Original intensity columns are left untouched. Rows failing
@@ -1348,16 +1458,22 @@ def tmt_normalization(df: pd.DataFrame,
 
     # GIS channels per batch, using the first non-empty annotation in the batch.
     batch_gis = {}
+    gis_unmapped_tokens = set()
     if use_gis_for_batch and gis_column in out.columns:
         for b in batch_levels:
             idx = batches[batches == b].index
             cols = []
             for cell in out.loc[idx, gis_column].dropna():
-                cols = _map_to_raw_intensity(_parse_channel_cell(cell), intensity_cols, intensity_prefix)
+                tokens = _parse_channel_cell(cell)
+                cols = _map_to_raw_intensity(tokens, intensity_cols, intensity_prefix)
                 if cols:
                     break
+                gis_unmapped_tokens.update(normalize_tmt_token(t) for t in tokens)
             batch_gis[b] = cols
     has_gis = any(len(v) > 0 for v in batch_gis.values())
+    if has_gis:
+        logger.info(f"GIS channels per batch: "
+                    f"{ {b: v for b, v in batch_gis.items()} }")
 
     phospho = str(type_experiment).strip().lower() == "phospho enrichment"
     requested = str(normalize_target or "auto").strip().lower()
@@ -1378,6 +1494,24 @@ def tmt_normalization(df: pd.DataFrame,
     if mode == "gis" and n_gis_batches < 2:
         logger.warning("GIS normalization needs GIS channels in at least two batches; falling back to median.")
         mode = "median"
+
+    if use_gis_for_batch and not has_gis:
+        if gis_column not in out.columns:
+            logger.warning(f"GIS normalization is enabled (norm_use_gis_for_batch=True) but the "
+                           f"'{gis_column}' column is missing from the data — check the grouping file "
+                           f"(the column must be named exactly '{gis_column}').")
+        else:
+            logger.warning(f"GIS normalization is enabled but no channel from '{gis_column}' could be "
+                           f"mapped to the intensity columns {intensity_cols[:4]}{'...' if len(intensity_cols) > 4 else ''}; "
+                           f"annotation tokens seen: {sorted(gis_unmapped_tokens) or 'none'}. "
+                           f"Channel tokens must match the reporter intensity columns: mass labels "
+                           f"('126', '127N', ...) for MSFragger, ordinals ('1'..'{len(intensity_cols)}') "
+                           f"or mass labels for Sage (tmt_1..tmt_{len(intensity_cols)}).")
+    elif mode == "gis":
+        no_gis_batches = [b for b in batch_levels if not batch_gis.get(b)]
+        if no_gis_batches:
+            logger.warning(f"Batches {no_gis_batches} have no usable GIS channels and will NOT be "
+                           f"cross-batch aligned; add '{gis_column}' for them or use norm_target=median.")
 
     if phospho and mode == "median":
         logger.warning(
@@ -1416,24 +1550,61 @@ def tmt_normalization(df: pd.DataFrame,
                 X_log.loc[idx, intensity_cols] = X_log.loc[idx, intensity_cols].subtract(shift - global_shift, axis=0)
 
     elif mode == "gis":
-        # Enrichment design: align plexes by the global internal standard only.
-        # No channel-wise median centering is applied, so global phosphorylation
-        # changes within a plex are not normalized away.
-        shifts = {}
+        # Enrichment design with a global internal standard (bridge/pool
+        # channel) in every plex: express each PSM as the log2-ratio to its
+        # OWN plex's bridge signal, i.e. subtract the per-PSM bridge value
+        # (the mean of the bridge channels when several are annotated).
+        #
+        # This is the standard bridge normalization for TMT enrichment
+        # workflows: the ratio corrects per-spectrum ion-yield differences
+        # within the plex AND aligns plexes with each other, because the
+        # bridge channel contains the same pooled sample in every plex.
+        # Unlike median centering it makes NO "most sites unchanged"
+        # assumption, so real global phosphorylation shifts between
+        # conditions are preserved.
+        #
+        # NOTE: the per-PSM ratio alone does NOT cancel constant per-channel
+        # offsets (unequal channel loading/labeling): ratio(ch) = true +
+        # (loading_ch - mean(loading_gis)), and the second term is identical
+        # for every PSM, so it survives as a systematic shift of the whole
+        # contrast. With gis_channel_center=True each channel is therefore
+        # additionally centered on its across-PSM median ratio within the
+        # plex (the batch's overall median level is added back to preserve
+        # the scale). This is the same robust constant-removal as in median
+        # normalization, but applied to bridge ratios rather than raw log2
+        # intensities.
+        n_ref_fallback = 0
         for b in batch_levels:
             gis_cols = batch_gis.get(b, [])
             if not gis_cols:
                 continue
             idx = batches[batches == b].index
-            vals = X_log.loc[idx, gis_cols].to_numpy(dtype=float)
-            shift = np.nanmedian(vals)
-            if np.isfinite(shift):
-                shifts[b] = float(shift)
-        if len(shifts) > 1:
-            global_shift = float(np.nanmedian(list(shifts.values())))
-            for b, shift in shifts.items():
-                idx = batches[batches == b].index
-                X_log.loc[idx, intensity_cols] = X_log.loc[idx, intensity_cols].subtract(shift - global_shift, axis=0)
+            ref = X_log.loc[idx, gis_cols].mean(axis=1, skipna=True)
+            if ref.isna().any():
+                # Rows without a measured bridge signal cannot be ratio-
+                # normalized; borrow the batch-median bridge level for the
+                # NORMALIZATION factor only (quantification is untouched).
+                batch_ref = float(np.nanmedian(ref.to_numpy(dtype=float)))
+                if np.isfinite(batch_ref):
+                    n_ref_fallback += int(ref.isna().sum())
+                    ref = ref.fillna(batch_ref)
+                else:
+                    logger.warning(f"Batch {b}: no measurable GIS signal at all; "
+                                   f"its channels are left in raw log2 scale.")
+                    continue
+            X_log.loc[idx, intensity_cols] = \
+                X_log.loc[idx, intensity_cols].sub(ref, axis=0)
+            if gis_channel_center:
+                # Remove the constant per-channel offsets left over by the
+                # bridge ratio (see the NOTE above).
+                ch_med = X_log.loc[idx, intensity_cols].median(axis=0, skipna=True)
+                center = float(np.nanmedian(ch_med.to_numpy(dtype=float)))
+                if np.isfinite(center):
+                    X_log.loc[idx, intensity_cols] = \
+                        X_log.loc[idx, intensity_cols].subtract(ch_med, axis=1).add(center)
+        if n_ref_fallback:
+            logger.info(f"GIS normalization: {n_ref_fallback} PSMs had no bridge "
+                        f"signal and were normalized with the batch-median bridge level.")
 
     out.loc[work_idx, norm_cols] = X_log[intensity_cols].to_numpy(dtype=float)
     return out

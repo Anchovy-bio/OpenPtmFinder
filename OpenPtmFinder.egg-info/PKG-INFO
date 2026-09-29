@@ -1,4 +1,4 @@
-Metadata-Version: 2.4
+Metadata-Version: 2.1
 Name: OpenPtmFinder
 Version: 2.1
 Summary: PTM Annotation Tool Based on Open Strategy Search
@@ -12,28 +12,6 @@ Classifier: Topic :: Scientific/Engineering :: Proteomics
 Classifier: Topic :: Scientific/Engineering :: Mass spectrometry
 Requires-Python: >=3.7
 Description-Content-Type: text/markdown
-Requires-Dist: deeplc==2.2.38
-Requires-Dist: tensorflow==2.11.0
-Requires-Dist: numpy==1.24.4
-Requires-Dist: pandas
-Requires-Dist: scipy
-Requires-Dist: pyteomics
-Requires-Dist: plotly
-Requires-Dist: statsmodels
-Requires-Dist: flask
-Requires-Dist: tqdm
-Requires-Dist: pyvis
-Requires-Dist: bs4
-Requires-Dist: dash
-Dynamic: author
-Dynamic: author-email
-Dynamic: classifier
-Dynamic: description
-Dynamic: description-content-type
-Dynamic: license
-Dynamic: requires-dist
-Dynamic: requires-python
-Dynamic: summary
 
 # OpenPtmFinder
 OpenPtmFinder is a powerful tool designed for the comprehensive analysis of post-translational modifications (PTMs) in tandem mass spectrometry-based proteomics data. It utilizes an open search strategy to accurately identify, annotate, and perform differential expression analysis of modifications, presenting the results in an interactive web application.

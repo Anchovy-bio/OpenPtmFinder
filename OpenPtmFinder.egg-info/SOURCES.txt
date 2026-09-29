@@ -14,9 +14,11 @@ openptmfinder/dbptm_annotation.py
 openptmfinder/functions.py
 openptmfinder/main.py
 openptmfinder/ptm_annotation.py
+openptmfinder/qc_figures.py
 openptmfinder/report.py
 openptmfinder/sage_preprocessing.py
 openptmfinder/signor_annotation.py
+openptmfinder/variance_calibration_figure.py
 openptmfinder/data/group_df.csv
 openptmfinder/data/unimod_tables.xml
 openptmfinder/templates/index.html

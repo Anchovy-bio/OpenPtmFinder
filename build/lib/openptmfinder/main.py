@@ -26,6 +26,7 @@ from .functions import (
     spectra_merge,
     map_mod_position,
     load_catalogue_sites,
+    drop_duplicates_list_safe,
     _release_memory
 )
 from .sage_preprocessing import prepare_sage_phospho, load_fasta_dict
@@ -277,6 +278,11 @@ def main():
     type_tmt = config.get('PARAMETERS', 'type_tmt', fallback='tmt10plex')
     calculation_pval = config.getboolean('PARAMETERS', 'calculation_pval', fallback=True)
     min_group_for_stats = int(config.get('STATISTICS', 'min_group_for_stats', fallback=2))
+    # Optional separate gate for the number of SAMPLES per contrast group
+    # (min_group_for_stats gates PSMs per site). Defaults to
+    # min_group_for_stats when not set.
+    min_samples_per_group = int(config.get('STATISTICS', 'min_samples_per_group',
+                                           fallback=min_group_for_stats))
     min_batches = int(config.get('STATISTICS', 'min_batches', fallback=1))
 
     # --- database site annotation (before statistics) ---
@@ -330,6 +336,7 @@ def main():
     huber_c = float(config.get('STATISTICS', 'huber_c', fallback=1.345))
     huber_iters = int(config.get('STATISTICS', 'huber_iters', fallback=3))
     var_floor_pct = float(config.get('STATISTICS', 'var_floor_pct', fallback=10.0))
+    tau2_mode = config.get('STATISTICS', 'tau2_mode', fallback='site')
     eb_d0_floor = float(config.get('STATISTICS', 'eb_d0_floor', fallback=2.0))
     eb_d0_ceil = float(config.get('STATISTICS', 'eb_d0_ceil', fallback=200.0))
 
@@ -347,6 +354,7 @@ def main():
                                 fallback='0.5,0.75,1,1.5,2')) if s)
     spike_fraction = float(config.get('STATISTICS', 'spike_fraction', fallback=0.05))
     spike_reps = int(config.get('STATISTICS', 'spike_reps', fallback=3))
+    spike_fc_thresh_frac = float(config.get('STATISTICS', 'spike_fc_thresh_frac', fallback=0.5))
 
     # --- modification filters and aliases ---
     exclude_modifications = [s for s in re.split(
@@ -357,6 +365,10 @@ def main():
     norm_min_fraction_valid = float(config.get('PARAMETERS', 'norm_min_fraction_valid', fallback=0.5))
     norm_use_gis_for_batch = config.getboolean('PARAMETERS', 'norm_use_gis_for_batch', fallback=True)
     norm_target = config.get('PARAMETERS', 'norm_target', fallback='auto')
+    # Per-channel median centering of GIS (bridge) ratios: removes constant
+    # per-channel loading/labeling offsets that the per-PSM bridge ratio
+    # cannot cancel (see functions.tmt_normalization).
+    norm_gis_channel_center = config.getboolean('PARAMETERS', 'norm_gis_channel_center', fallback=True)
 
     # --- Sage / enriched-PTM preprocessing (used when search_engine='sage') ---
     sage_results_filename = config.get('PARAMETERS', 'sage_results_filename', fallback='results.sage.tsv')
@@ -373,6 +385,7 @@ def main():
 
     stats_kwargs = dict(
         min_group_for_stats=min_group_for_stats,
+        min_samples_per_group=min_samples_per_group,
         min_batches=min_batches,
         method=method,
         type_experiment=type_experiment,
@@ -382,6 +395,7 @@ def main():
         huber_c=huber_c,
         huber_iters=huber_iters,
         var_floor_pct=var_floor_pct,
+        tau2_mode=tau2_mode,
         eb_d0_floor=eb_d0_floor,
         eb_d0_ceil=eb_d0_ceil,
         run_permutation=run_permutation,
@@ -395,10 +409,11 @@ def main():
         spike_effects=spike_effects,
         spike_fraction=spike_fraction,
         spike_reps=spike_reps,
+        spike_fc_thresh_frac=spike_fc_thresh_frac,
     )
 
     logger.info(f'PARAMETERS:\n  - type_of_modifications: {type_of_modification}\n  - name_of_modification: {name_of_modification}\n  - localization_score_threshold: {localization_score_threshold}\n  - mass_tolerance: {mass_tolerance}\n  - fdr_threshold: {fdr_threshold}\n  - type_tmt: {type_tmt}\n  - calculation_pval: {calculation_pval}\n  - min_group_for_stats: {min_group_for_stats}\n  - sorting_pepxml: {sorting_pepxml}\n  - port: {port_n}\n  - min_hits_for_fdr_calc: {min_hits_for_fdr_calc}\n  - default_hyperscore_threshold: {default_hyperscore_threshold}\n  - default_expect_threshold: {default_expect_threshold}')
-    logger.info(f'STATS PARAMETERS:\n  - calculating_method: {method}\n  - type_experiment: {type_experiment}\n  - min_batches: {min_batches}\n  - min_sites_mod: {min_sites_mod}\n  - min_ref: {min_ref}\n  - min_obs_per_site: {min_obs_per_site}\n  - min_pairs_for_stoich: {min_pairs_for_stoich}\n  - min_sites_for_common: {min_sites_for_common}\n  - min_sites_eb: {min_sites_eb}\n  - icc_mode: {icc_mode}\n  - fixed_icc: {fixed_icc}\n  - huber_c: {huber_c}\n  - huber_iters: {huber_iters}\n  - var_floor_pct: {var_floor_pct}\n  - eb_d0_floor: {eb_d0_floor}\n  - eb_d0_ceil: {eb_d0_ceil}\n  - exclude_modifications: {exclude_modifications}\n  - modification_aliases: {modification_aliases!r}\n  - run_permutation: {run_permutation}\n  - n_perm: {n_perm}\n  - perm_alpha: {perm_alpha}\n  - perm_logfc_thresh: {perm_logfc_thresh}\n  - perm_exact_threshold: {perm_exact_threshold}\n  - perm_seed: {perm_seed}\n  - perm_calib_perms: {perm_calib_perms}\n  - run_spikein: {run_spikein}\n  - spike_effects: {spike_effects}\n  - spike_fraction: {spike_fraction}\n  - spike_reps: {spike_reps}')
+    logger.info(f'STATS PARAMETERS:\n  - calculating_method: {method}\n  - type_experiment: {type_experiment}\n  - min_batches: {min_batches}\n  - min_sites_mod: {min_sites_mod}\n  - min_ref: {min_ref}\n  - min_obs_per_site: {min_obs_per_site}\n  - min_pairs_for_stoich: {min_pairs_for_stoich}\n  - min_sites_for_common: {min_sites_for_common}\n  - min_sites_eb: {min_sites_eb}\n  - icc_mode: {icc_mode}\n  - fixed_icc: {fixed_icc}\n  - huber_c: {huber_c}\n  - huber_iters: {huber_iters}\n  - var_floor_pct: {var_floor_pct}\n  - tau2_mode: {tau2_mode}\n  - eb_d0_floor: {eb_d0_floor}\n  - eb_d0_ceil: {eb_d0_ceil}\n  - exclude_modifications: {exclude_modifications}\n  - modification_aliases: {modification_aliases!r}\n  - run_permutation: {run_permutation}\n  - n_perm: {n_perm}\n  - perm_alpha: {perm_alpha}\n  - perm_logfc_thresh: {perm_logfc_thresh}\n  - perm_exact_threshold: {perm_exact_threshold}\n  - perm_seed: {perm_seed}\n  - perm_calib_perms: {perm_calib_perms}\n  - run_spikein: {run_spikein}\n  - spike_effects: {spike_effects}\n  - spike_fraction: {spike_fraction}\n  - spike_reps: {spike_reps}\n  - spike_fc_thresh_frac: {spike_fc_thresh_frac}')
     logger.info(f'NORMALIZATION PARAMETERS:\n  - norm_target: {norm_target}\n  - norm_min_fraction_valid: {norm_min_fraction_valid}\n  - norm_use_gis_for_batch: {norm_use_gis_for_batch}')
     logger.info(f'INPUT/PREPROCESSING:\n  - search_engine: {search_engine}\n  - sage_results_filename: {sage_results_filename}\n  - sage_tmt_filename: {sage_tmt_filename}\n  - sage_intensity_prefix: {sage_intensity_prefix}\n  - sage_fdr_method: {sage_fdr_method}\n  - sage_mod_keep_regex: {sage_mod_keep_regex}\n  - sage_mod_name: {sage_mod_name}\n  - sage_require_mod: {sage_require_mod}\n  - sage_map_all_proteins: {sage_map_all_proteins}')
     logger.info(f'DB ANNOTATION:\n  - db_annotation: {db_annotation}\n  - iptmnet_rescue: {iptmnet_rescue}\n  - iptmnet_window: {iptmnet_window}\n  - iptmnet_source: {iptmnet_source}\n  - dbptm_annotation: {dbptm_annotation}\n  - dbptm_window: {dbptm_window}\n  - signor_annotation: {signor_annotation}\n  - signor_organism: {signor_organism}\n  - signor_network: {signor_network}\n  - signor_max_workers: {signor_max_workers}')
@@ -677,7 +692,8 @@ def main():
                                    use_gis_for_batch=norm_use_gis_for_batch,
                                    normalize_target=norm_target,
                                    type_experiment=type_experiment,
-                                   duplicate_spectrum=['spectrum_y'])
+                                   duplicate_spectrum=['spectrum_y'],
+                                   gis_channel_center=norm_gis_channel_center)
             if norm_df is None: sys.exit(1)
             norm_df.to_pickle(norm_df_path)
             with open(norm_meta_path, "w", encoding="utf-8") as fh:
@@ -893,6 +909,55 @@ def main():
                                  subset=['id_prot', 'position_in_protein',
                                          'modified_peptide_x'])
 
+        if is_phospho_experiment:
+            # Phospho-enrichment preparations — hoisted ahead of the
+            # database annotations so they can consume this table too:
+            #  - sage tables use the sage column names (protein/peptide/
+            #    scannr); the DB annotators (iPTMnet/dbPTM/SIGNOR) expect
+            #    the canonical ones (id_prot/modified_peptide_x/spectrum_y).
+            #    Aliases are added WITHOUT dropping the originals —
+            #    statistics() prefers the canonical name when both exist,
+            #    so the statistical branch is unaffected.
+            #  - reference-based filtering is not applicable: enrichment
+            #    data have no reference peptides.
+            for _dst, _src in {'id_prot': 'protein',
+                               'modified_peptide_x': 'peptide',
+                               'spectrum_y': 'scannr'}.items():
+                # Alias is (re)built when the canonical column is absent OR
+                # present but entirely empty (a stale/placeholder column
+                # would otherwise silently disable the DB annotations).
+                _needs_alias = (_dst not in stats_df.columns
+                                or stats_df[_dst].isna().all())
+                if _needs_alias and _src in stats_df.columns:
+                    stats_df[_dst] = stats_df[_src]
+                elif _needs_alias:
+                    logger.warning(f"Enrichment table has neither '{_dst}' nor "
+                                   f"'{_src}'; database annotation may be skipped.")
+            if 'Modification' not in stats_df.columns:
+                stats_df['Modification'] = sage_mod_name if search_engine == 'sage' else 'Phospho'
+            if 'peptide_clean' not in stats_df.columns and 'peptide' in stats_df.columns:
+                stats_df['peptide_clean'] = stats_df['peptide'].astype(str).str.replace(r'[^A-Z]', '', regex=True)
+            if 'isotope_error' not in stats_df.columns:
+                stats_df['isotope_error'] = 0
+            # The site residue is not encoded in the enrichment modification
+            # label ('Phospho', not 'Phospho@S'): recover it from the FASTA
+            # at position_in_protein so the mod_AA annotation column (and
+            # the residue-aware DB matching downstream) is informative.
+            if ('mod_AA' not in stats_df.columns
+                    or stats_df['mod_AA'].isna().all()):
+                _fd = _fasta_dict()
+                if _fd and {'id_prot', 'position_in_protein'} <= set(stats_df.columns):
+                    _seqs = stats_df['id_prot'].astype(str).map(_fd)
+                    _poss = pd.to_numeric(stats_df['position_in_protein'],
+                                          errors='coerce')
+                    stats_df['mod_AA'] = pd.Series(
+                        [(s[int(p) - 1] if isinstance(s, str) and np.isfinite(p)
+                          and 1 <= int(p) <= len(s) else pd.NA)
+                         for s, p in zip(_seqs, _poss)],
+                        index=stats_df.index, dtype='string')
+                    logger.info("Site residues recovered from the FASTA into "
+                                "'mod_AA' for the enrichment table.")
+
         db_annotation_input = build_db_annotation_input()
 
         # --- shared UniProt accession-mapping cache -----------------------
@@ -919,7 +984,10 @@ def main():
         # are gated: iptmnet_rescue=True replaces position_in_protein with
         # the rescued position; False — positions stay original and the
         # annotation columns (in_iPTM, perhapse_*) are informational only.
-        if (not is_phospho_experiment) and db_annotation:
+        # For phospho-enrichment data the annotation runs as well, but is
+        # INFORMATIONAL only (no type refinement, no position rescue — see
+        # the is_phospho_experiment branch below).
+        if db_annotation:
             annotation_path = os.path.join(output_dir, 'iptmnet_positions.csv')
             cres = None
             if os.path.isfile(annotation_path) and not args.recalc_results:
@@ -942,7 +1010,25 @@ def main():
                     cres.to_csv(annotation_path, index=False)
                     logger.info(f"iPTMnet annotation is saved in {annotation_path}")
 
-            if cres is not None:
+            if cres is not None and is_phospho_experiment:
+                # Phospho enrichment: iPTMnet annotation is INFORMATIONAL
+                # only (in_iPTM / perhapse_*). Position rescue and
+                # modification-type refinement are NOT applied: with no
+                # reference peptides the identified site itself is the
+                # quantified entity, and re-typing/re-positioning it would
+                # break the one-to-one link between the quantified rows and
+                # the site keys used by the enrichment statistics below.
+                cres['position_in_protein'] = pd.to_numeric(
+                    cres['position_in_protein'], errors='coerce').astype('Int64')
+                stats_df['position_in_protein'] = pd.to_numeric(
+                    stats_df['position_in_protein'], errors='coerce').astype('Int64')
+                stats_df = stats_df.merge(
+                    cres[['id_prot', 'position_in_protein', 'modified_peptide_x',
+                          'in_iPTM', 'perhapse_in_iPTM', 'perhapse_position',
+                          'perhapse_ptm_type']],
+                    how='left',
+                    on=['id_prot', 'position_in_protein', 'modified_peptide_x'])
+            elif cres is not None:
                 cres['position_in_protein'] = cres['position_in_protein'].astype('int')
                 stats_df['position_in_protein'] = stats_df['position_in_protein'].astype('int')
                 stats_df = stats_df.merge(cres[['id_prot', 'position_in_protein', 'modified_peptide_x',
@@ -980,7 +1066,7 @@ def main():
                 # rescued_* have served their purpose (nothing downstream
                 # references them); the perhapse_* columns stay informational.
                 del stats_df['rescued_position'], stats_df['rescued_ptm_type']
-            else:
+            elif not is_phospho_experiment:
                 stats_df = stats_df.drop_duplicates(
                     subset=['id_prot', 'position_in_protein', 'modified_peptide_x',
                             'Modification', 'spectrum_y'])
@@ -989,15 +1075,15 @@ def main():
                         "(modification types were still reassigned to PTM classes).")
             stats_df = stats_df.drop_duplicates(subset=['id_prot','position_in_protein','modified_peptide_x',
                                                         'Modification','spectrum_y'])
-        else:
-            logger.info("Phospho-enrichment branch: skipping iPTMnet rescue and reference-based filtering.")
-            if 'Modification' not in stats_df.columns:
-                stats_df['Modification'] = sage_mod_name if search_engine == 'sage' else 'Phospho'
-            if 'peptide_clean' not in stats_df.columns and 'peptide' in stats_df.columns:
-                stats_df['peptide_clean'] = stats_df['peptide'].astype(str).str.replace(r'[^A-Z]', '', regex=True)
-            if 'isotope_error' not in stats_df.columns:
-                stats_df['isotope_error'] = 0
-            stats_df = stats_df.drop_duplicates().reset_index(drop=True)
+
+        if is_phospho_experiment:
+            logger.info("Phospho-enrichment branch: no reference-based "
+                        "filtering; database annotation (if enabled) is "
+                        "informational only.")
+            # TMT_group*/mix_channels are stored as Python lists by the sample
+            # annotation; a plain full-frame drop_duplicates() cannot hash them
+            # ("TypeError: unhashable type: 'list'").
+            stats_df = drop_duplicates_list_safe(stats_df).reset_index(drop=True)
 
         # --- site annotation via dbPTM (optional, before statistics) ---
         # dbptm_annotation=True: ALL identified unique sites (the full
@@ -1009,7 +1095,8 @@ def main():
         # The result is cached in output_dir/dbptm_positions.csv
         # (reused while it covers the current catalogue; reset with
         # --recalc_results). Independent of db_annotation (iPTMnet).
-        if (not is_phospho_experiment) and dbptm_annotation:
+        # Runs for phospho-enrichment data too (informational columns only).
+        if dbptm_annotation:
             # iPTMnet rescue above may have replaced stats_df positions —
             # rebuild the input so the dbPTM merge below still matches.
             db_annotation_input = build_db_annotation_input()
@@ -1061,7 +1148,6 @@ def main():
         # modification types.
         mod_type = stats_df['Modification'].astype('string').str.split('@').str[0]
         mods = sorted(m for m in mod_type.dropna().unique() if m != 'reference')
-        mods = ['Phosphorylation']
         logger.info(f"Modifications to test ({len(mods)}): {mods}")
 
         ref_mask_all = stats_df['Modification'] == 'reference'
@@ -1154,9 +1240,12 @@ def main():
                 spikein_df.to_csv(os.path.join(output_dir, f"spikein_{method}_{tag}.csv"),
                                   index=False)
                 for (con, eff), grp in spikein_df.groupby(['contrast', 'effect_size']):
-                    logger.info(f"Spike-in [{tag}, {con}]: |log2FC|={eff:g} -> "
+                    logger.info(f"Spike-in [{tag}, {con}]: |log2FC|={eff:g} "
+                                f"(FC gate >= {grp['fc_thresh_used'].iloc[0]:g}) -> "
                                 f"TPR={grp['tpr'].mean():.2f}, "
-                                f"FP={grp['n_false_pos'].mean():.1f}")
+                                f"TPR_pval={grp['tpr_pval'].mean():.2f}, "
+                                f"FP={grp['n_false_pos'].mean():.1f}, "
+                                f"FP_pval={grp['n_false_pos_pval'].mean():.1f}")
             logger.info(f"The final statistical result of '{tag}' is saved "
                         f"(final_stat_result_{method}_{tag}.csv)")
             return True
@@ -1258,8 +1347,9 @@ def main():
         # merged into stats_df); SIGNOR annotation is performed here (after
         # the statistics, which it does not affect) on the same full site
         # set and is likewise added to stats_df; then the final file is
-        # saved.
-        if (db_annotation or dbptm_annotation or signor_annotation) and not is_phospho_experiment:
+        # saved. Applies to phospho-enrichment runs as well (the sage column
+        # aliases were added before the iPTMnet step).
+        if db_annotation or dbptm_annotation or signor_annotation:
             try:
                 logger.info("Saving db annotation results.")
                 if stats_df is None or 'id_prot' not in stats_df.columns:

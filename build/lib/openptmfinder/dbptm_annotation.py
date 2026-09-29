@@ -50,7 +50,7 @@ import requests
 from bs4 import BeautifulSoup
 
 try:  # package import
-    from .ptm_annotation import normalize_mod, classes_compatible
+    from .ptm_annotation import normalize_mod, classes_compatible, site_mod_labels
     from .dbconnect import (apply_idmap, resolve_unmapped_ids,
                             _request_with_retry)
 except ImportError:  # standalone usage
