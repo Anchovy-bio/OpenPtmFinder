@@ -8,7 +8,7 @@
 
 OpenPtmFinder is a Python tool for open-search PTM analysis in TMT-based proteomics. It combines mass-shift interpretation, residue-level site construction, reporter-ion normalization, differential analysis, protein-abundance adjustment, database annotation, and interactive reporting in one workflow.
 
-OpenPtmFinder uses identifications and mass-shift interpretations produced by **MSFragger, Sage, and [AA_stat](https://github.com/SimpleNumber/aa_stat)**; it does not replace these upstream tools.
+OpenPtmFinder uses identifications and mass-shift interpretations produced by **[MSFragger](https://github.com/Nesvilab/MSFragger), [Sage](https://github.com/lazear/sage), and [AA_stat](https://github.com/SimpleNumber/aa_stat)**; it does not replace these upstream tools.
 
 ## Main features
 
