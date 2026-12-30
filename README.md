@@ -2,13 +2,13 @@
 
 <p align="left">
   <a href="https://www.python.org/"><img alt="Python 3.10–3.11" src="https://img.shields.io/badge/Python-3.10--3.11-3776AB?style=for-the-badge&logo=python&logoColor=white"></a>
-  <img alt="OpenPtmFinder 2.1" src="https://img.shields.io/badge/OpenPtmFinder-2.1-6C5CE7?style=for-the-badge">
+  <img alt="OpenPtmFinder 3.0" src="https://img.shields.io/badge/OpenPtmFinder-3.0-6C5CE7?style=for-the-badge">
   <a href="https://www.apache.org/licenses/LICENSE-2.0"><img alt="Apache 2.0" src="https://img.shields.io/badge/License-Apache--2.0-2E8B57?style=for-the-badge"></a>
 </p>
 
 OpenPtmFinder is a Python tool for open-search PTM analysis in TMT-based proteomics. It combines mass-shift interpretation, residue-level site construction, reporter-ion normalization, differential analysis, protein-abundance adjustment, database annotation, and interactive reporting in one workflow.
 
-OpenPtmFinder uses identifications and mass-shift interpretations produced by **MSFragger, Sage, and AA_stat**; it does not replace these upstream tools.
+OpenPtmFinder uses identifications and mass-shift interpretations produced by **MSFragger, Sage, and [AA_stat](https://github.com/SimpleNumber/aa_stat)**; it does not replace these upstream tools.
 
 ## Main features
 
@@ -35,7 +35,7 @@ For Sage, `sage_dir` may point to one result directory or a parent containing se
 
 ## Installation
 
-OpenPtmFinder 2.1 requires **Python 3.10 or 3.11**. A separate environment is recommended because the package includes pinned scientific and deep-learning dependencies.
+OpenPtmFinder 3.0 requires **Python 3.10 or 3.11**. A separate environment is recommended because the package includes pinned scientific and deep-learning dependencies.
 
 ```bash
 conda create -n openptmfinder python=3.11 -y
@@ -54,16 +54,16 @@ OpenPtmFinder --help
 
 ## Configuration
 
-Ready-to-edit templates with inline parameter descriptions are stored in `openptmfinder/data/`:
+Ready-to-edit templates with inline parameter descriptions are stored in [openptmfinder/data/](openptmfinder/data/):
 
 - [MSFragger whole-proteome open search](openptmfinder/data/config_whole_proteome.ini)
 - [Sage phospho-enrichment analysis](openptmfinder/data/config_phospho_enriched.ini)
 
-The complete default configuration is available in [openptmfinder/data/config.ini](openptmfinder/data/config.ini). UniMod, iPTMnet, and the example grouping CSV are also stored in this directory.
+UniMod, iPTMnet, and the example grouping CSV are stored in the same directory. The repository provides these two analysis examples rather than a preselected `config.ini`; choose one and pass it explicitly with `--config`.
 
 **The values shown in each template are the defaults for that analysis workflow unless a comment states otherwise.** Before running, replace every `/path/to/...` placeholder in the selected template. Empty fields are intentionally unused in that analysis branch. Numeric and Boolean values in unused sections are retained where required by the current configuration parser.
 
-When `--config` is omitted, OpenPtmFinder searches `./config.ini`, `~/.config/OpenPtmFinder/config.ini`, `/etc/OpenPtmFinder/config.ini`, and then `openptmfinder/data/config.ini`. The former package-root location `openptmfinder/config.ini` remains supported for backward compatibility.
+When `--config` is omitted, OpenPtmFinder searches `./config.ini`, `~/.config/OpenPtmFinder/config.ini`, `/etc/OpenPtmFinder/config.ini`, and then `openptmfinder/data/config.ini`.
 
 ## Quick start
 
@@ -141,6 +141,8 @@ OpenPtmFinder reuses identification, annotation, normalization, and statistical 
 OpenPtmFinder --config /path/to/config.ini --recalc_results
 ```
 
+When changing only `calculating_method`, for example from `site_robust` to `peptide_robust`, you can keep the same `output_dir` and run `--recalc_results`. Compatible upstream identification caches are reused, while normalization and downstream statistical results are recalculated.
+
 For a clean analysis after changing upstream identifications or modification-selection settings, use a new `output_dir`; existing identification caches may otherwise be reused.
 
 To rebuild HTML outputs from completed results without preprocessing, statistical refitting, or database queries:
@@ -164,19 +166,13 @@ OpenPtmFinder \
 
 Run `OpenPtmFinder --help` for the complete command-line interface.
 
-## Development
-
-Run the included unit tests from a development checkout:
-
-```bash
-python -m unittest discover -s tests -v
-```
+## Reproducibility
 
 For reproducible analyses, preserve the OpenPtmFinder version or commit, completed configuration, grouping CSV, upstream search settings, log file, and final result tables.
 
 ## License and third-party resources
 
-OpenPtmFinder 2.1 is distributed under the [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0), as declared in `setup.py`.
+OpenPtmFinder 3.0 is distributed under the [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0), as declared in `setup.py`.
 
 External resources retain their own licenses and citation requirements. The bundled iPTMnet data retain the license and citation notice distributed with the data files. When using iPTMnet, dbPTM, SIGNOR, UniMod, AA_stat, MSFragger, Sage, or DeepLC, cite the corresponding resource according to its documentation.
 
