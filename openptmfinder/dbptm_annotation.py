@@ -22,18 +22,21 @@ UniProt accession -> dbPTM entry name resolution:
 Runs BEFORE the statistical analysis (whole-proteome branch only), after /
 independently of the iPTMnet annotation:
 
-  1. Unique modified sites are collected from the PSM table (annotation is
-     per unique site, NOT per PSM).
+  1. Unique modified positions are collected from the PSM table (one row per
+     modification type at a protein position, NOT per PSM). Different
+     modifications at the same residue remain separate positions.
   2. dbPTM experimental-site tables are fetched per protein (multithreaded).
   3. Typed matching: a site is 'in_dbPTM' if a dbPTM entry of the SAME
      normalized PTM class sits at the exact position; 'perhapse_*' describes
      the nearest same-class entry within +/- window residues (same semantics
      as the iPTMnet annotation in ptm_annotation.py).
 
-Output columns (one row per unique site):
-    id_prot, position_in_protein, modified_peptide_x, mods,
-    in_dbPTM, dbptm_ptm_types, dbptm_pmids,
+Output columns (one row per unique protein-position-modification):
+    id_prot, position_in_protein, Modification, all_ptm_classes,
+    in_dbPTM, dbptm_ptm_types, dbptm_matched_ptm_classes, dbptm_pmids,
     perhapse_in_dbPTM, perhapse_position_dbptm, perhapse_ptm_type_dbptm
+    (perhapse_ptm_type_dbptm is the refined class in the USER's vocabulary,
+    not the raw dbPTM label — same semantics as the iPTMnet annotation).
 
 Python 3.10 compatible.
 """
@@ -50,11 +53,15 @@ import requests
 from bs4 import BeautifulSoup
 
 try:  # package import
-    from .ptm_annotation import normalize_mod, classes_compatible, site_mod_labels
+    from .ptm_annotation import (classes_compatible, aggregate_site_labels,
+                                 _refined_class, CanonicalCoordinateMapper,
+                                 COORDINATE_COLUMNS)
     from .dbconnect import (apply_idmap, resolve_unmapped_ids,
                             _request_with_retry)
 except ImportError:  # standalone usage
-    from ptm_annotation import normalize_mod, classes_compatible, site_mod_labels
+    from ptm_annotation import (classes_compatible, aggregate_site_labels,
+                                _refined_class, CanonicalCoordinateMapper,
+                                COORDINATE_COLUMNS)
     from dbconnect import (apply_idmap, resolve_unmapped_ids,
                            _request_with_retry)
 
@@ -117,10 +124,15 @@ DBPTM_TYPE_MAPPING = {
     's-nitrosation': 'S-Nitrosylation',
     'propionylation': 'Propionylation',
     '2-hydroxyisobutyrylation': '2-Hydroxyisobutyrylation',
-    'deamidation': 'Deamidation',
+    'deamidation': 'Deamidated',
     'benzoylation': 'Benzoylation',
     'cholesterol modification': 'Cholesterol modification',
     'glycosylphosphatidylinositol anchor': 'GPI-anchor',
+    # persulfide: dbPTM names S-sulfhydration differently from the catalogue
+    # vocabulary — route both spellings to the catalogue class 'persulfide'.
+    'persulfidation': 'persulfide',
+    'sulfhydration': 'persulfide',
+    's-sulfhydration': 'persulfide',
 }
 
 
@@ -129,7 +141,13 @@ def normalize_dbptm_type(ptm_type):
     Unmapped types are returned unchanged."""
     if not isinstance(ptm_type, str):
         return None
-    return DBPTM_TYPE_MAPPING.get(ptm_type.strip().lower(), ptm_type.strip())
+    raw = ptm_type.strip()
+    # dbPTM exports/pages use both spaces and underscores (for example
+    # 'O-linked Glycosylation' and 'O-linked_Glycosylation').  Canonicalize
+    # separators before the exact vocabulary lookup; otherwise the same
+    # glycosylation entry silently remains unmatched.
+    key = re.sub(r'[\s_]+', ' ', raw.replace('–', '-').replace('—', '-')).lower()
+    return DBPTM_TYPE_MAPPING.get(key, raw)
 
 
 # ---------------------------------------------------------------------------
@@ -283,6 +301,12 @@ def fetch_dbptm_long(protein_ids, fasta_file: str, max_workers: int = 10,
     if not ids:
         return pd.DataFrame(columns=cols)
 
+    # dbPTM is a shared public web server: cap the thread count no matter
+    # what the caller passes (main passes nproc, which can be 64+). A large
+    # pool gets the client throttled by the server and LOOKS like an
+    # infinite hang.
+    max_workers = max(1, min(int(max_workers), 10))
+
     # Isoform accessions ('P04637-2') resolve through the canonical accession.
     native = {p: p.split('-')[0] for p in ids}
 
@@ -292,7 +316,7 @@ def fetch_dbptm_long(protein_ids, fasta_file: str, max_workers: int = 10,
     remapped = {p: a for p, a in search_acc.items() if a != native[p]}
     if remapped:
         logger.info(f"UniProt ID-mapping cache: searching dbPTM with current "
-                    f"accessions for {len(remapped)} proteins: {remapped}")
+                    f"accessions for {len(remapped)} proteins.")
 
     fasta_entries = {}
     try:
@@ -310,8 +334,12 @@ def fetch_dbptm_long(protein_ids, fasta_file: str, max_workers: int = 10,
     session.headers.update({
         'User-Agent': 'OpenPtmFinder dbPTM annotation (academic research use)'})
     failed = []  # proteins lost to server/network failures (NOT genuine misses)
+    t0 = time.time()
     try:
         if missing:
+            logger.info(f"dbPTM: resolving entry names for {len(missing)} proteins "
+                        f"({max_workers} threads)...")
+            done = 0
             with ThreadPoolExecutor(max_workers=max_workers) as executor:
                 futures = {executor.submit(search_dbptm_entry_name, search_acc[p], session): p
                            for p in missing}
@@ -324,19 +352,28 @@ def fetch_dbptm_long(protein_ids, fasta_file: str, max_workers: int = 10,
                         failed.append(p)
                         logger.warning(f"dbPTM entry-name search failed for {p}: {e}")
                         continue
+                    finally:
+                        done += 1
+                        if done % 50 == 0 or done == len(futures):
+                            logger.info(f"dbPTM: entry-name search progress "
+                                        f"{done}/{len(futures)} "
+                                        f"({time.time() - t0:.0f}s elapsed)")
                     if entry:
                         id2entry[p] = entry
 
         unresolved = [p for p in ids if p not in id2entry and p not in failed]
         if unresolved:
             logger.info(f"dbPTM: no entry name for {len(unresolved)} proteins "
-                        f"(skipped): {unresolved[:10]}{'...' if len(unresolved) > 10 else ''}")
+                        f"(skipped).")
 
         entry2ids = {}
         for p, entry in id2entry.items():
             entry2ids.setdefault(entry, []).append(p)
 
         df_list = []
+        logger.info(f"dbPTM: fetching info pages for {len(entry2ids)} proteins "
+                    f"({max_workers} threads)...")
+        done = 0
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
             futures = {executor.submit(fetch_dbptm_protein, entry, session): entry
                        for entry in entry2ids}
@@ -349,6 +386,11 @@ def fetch_dbptm_long(protein_ids, fasta_file: str, max_workers: int = 10,
                     failed.extend(entry2ids[entry])
                     logger.warning(f"dbPTM page fetch failed for {entry}: {e}")
                     continue
+                finally:
+                    done += 1
+                    if done % 50 == 0 or done == len(futures):
+                        logger.info(f"dbPTM: page fetch progress {done}/{len(futures)} "
+                                    f"({time.time() - t0:.0f}s elapsed)")
                 if df is None or df.empty:
                     continue
                 for p in entry2ids[entry]:
@@ -380,10 +422,10 @@ def fetch_dbptm_long(protein_ids, fasta_file: str, max_workers: int = 10,
                 mapping = None
             if mapping:
                 logger.info(f"dbPTM: UniProt ID mapping resolved {len(mapping)} "
-                            f"of {len(acc2orig)} proteins without dbPTM data: "
-                            f"{mapping}")
+                            f"of {len(acc2orig)} proteins without dbPTM data.")
                 # new accession -> dbPTM entry name -> info page
                 retry_entries = {}
+                done = 0
                 with ThreadPoolExecutor(max_workers=max_workers) as executor:
                     futures = {executor.submit(search_dbptm_entry_name, new, session): old
                                for old, new in mapping.items()}
@@ -396,9 +438,15 @@ def fetch_dbptm_long(protein_ids, fasta_file: str, max_workers: int = 10,
                             logger.warning(f"dbPTM entry-name search failed for "
                                            f"{mapping[old]}: {e}")
                             continue
+                        finally:
+                            done += 1
+                            if done % 50 == 0 or done == len(futures):
+                                logger.info(f"dbPTM: retry entry-name search progress "
+                                            f"{done}/{len(futures)}")
                         if entry:
                             retry_entries.setdefault(entry, []).append(old)
                 if retry_entries:
+                    done = 0
                     with ThreadPoolExecutor(max_workers=max_workers) as executor:
                         futures = {executor.submit(fetch_dbptm_protein, entry, session): entry
                                    for entry in retry_entries}
@@ -411,6 +459,11 @@ def fetch_dbptm_long(protein_ids, fasta_file: str, max_workers: int = 10,
                                               for p in acc2orig[old])
                                 logger.warning(f"dbPTM page fetch failed for {entry}: {e}")
                                 continue
+                            finally:
+                                done += 1
+                                if done % 50 == 0 or done == len(futures):
+                                    logger.info(f"dbPTM: retry page fetch progress "
+                                                f"{done}/{len(futures)}")
                             if df is None or df.empty:
                                 continue
                             for old in retry_entries[entry]:
@@ -460,6 +513,7 @@ def _match_dbptm(sites: pd.DataFrame, dbptm: pd.DataFrame, window: int) -> pd.Da
     sites = sites.copy()
     sites['in_dbPTM'] = False
     sites['dbptm_ptm_types'] = None
+    sites['dbptm_matched_ptm_classes'] = None
     sites['dbptm_pmids'] = None
     sites['perhapse_in_dbPTM'] = False
     sites['perhapse_position_dbptm'] = np.nan
@@ -473,10 +527,13 @@ def _match_dbptm(sites: pd.DataFrame, dbptm: pd.DataFrame, window: int) -> pd.Da
         dbptm_ptm_types=('dbptm_type', lambda s: ';'.join(sorted(set(s.dropna().astype(str))))),
         dbptm_pmids=('dbptm_pmid', lambda s: ';'.join(sorted(set(s.dropna().astype(str))))),
     ).reset_index()
-    exact_any = sites[['id_prot', 'position_in_protein']].copy()
+    exact_any = sites[['id_prot', 'canonical_position',
+                       'canonical_residue_match']].copy()
     exact_any['site_row'] = sites.index
+    exact_any = exact_any[exact_any['canonical_position'].notna()
+                          & exact_any['canonical_residue_match'].fillna(False)]
     exact_any = exact_any.merge(
-        agg, left_on=['id_prot', 'position_in_protein'],
+        agg, left_on=['id_prot', 'canonical_position'],
         right_on=['id_prot', 'dbptm_position'], how='inner')
     if not exact_any.empty:
         rows = exact_any['site_row'].to_numpy()
@@ -485,9 +542,17 @@ def _match_dbptm(sites: pd.DataFrame, dbptm: pd.DataFrame, window: int) -> pd.Da
         sites.loc[rows, 'dbptm_pmids'] = pm.to_numpy()
 
     # --- typed matching (same class only; a generic db-side 'Glycosylation'
-    # also annotates O-/N-/C-glycosylation sites — see classes_compatible) ---
-    left = sites[['id_prot', 'position_in_protein', 'norm_mod']].copy()
-    left['site_row'] = sites.index
+    # also annotates O-/N-/C-glycosylation sites — see classes_compatible).
+    # Multi-label sites are exploded into (site, class) pairs so EVERY
+    # interpretation label participates in the matching ---
+    left = sites[['id_prot', 'canonical_position',
+                  'canonical_residue_match']].copy()
+    left = left[left['canonical_position'].notna()
+                & left['canonical_residue_match'].fillna(False)]
+    left['site_row'] = left.index
+    left['norm_mod'] = sites['norm_mods'] if 'norm_mods' in sites.columns \
+        else sites['norm_mod'].map(lambda c: (c,))
+    left = left.explode('norm_mod')
     m = left.merge(dbptm[['id_prot', 'dbptm_position', 'dbptm_type', 'dbptm_norm']],
                    on='id_prot', how='inner')
     m = m[[classes_compatible(d, s)
@@ -495,22 +560,39 @@ def _match_dbptm(sites: pd.DataFrame, dbptm: pd.DataFrame, window: int) -> pd.Da
     if m.empty:
         return sites
 
-    m['dist'] = (m['dbptm_position'] - m['position_in_protein'].astype(float)).abs()
+    m['dist'] = (m['dbptm_position'] - m['canonical_position'].astype(float)).abs()
 
-    exact = m.groupby('site_row')['dist'].min()
-    sites.loc[exact.index[exact == 0], 'in_dbPTM'] = True
+    exact = m[m['dist'] == 0]
+    if not exact.empty:
+        sites.loc[exact['site_row'].unique(), 'in_dbPTM'] = True
+        # Unlike dbptm_ptm_types (ALL raw labels at this residue), this column
+        # states exactly which experimental/site classes were confirmed.  It
+        # prevents a phosphorylation match from looking like confirmation of
+        # a glycosylation interpretation at the same position.
+        hit = exact.groupby('site_row')['norm_mod'].agg(set)
+        order = sites['norm_mods'] if 'norm_mods' in sites.columns \
+            else sites['norm_mod'].map(lambda c: (c,))
+        sites.loc[hit.index, 'dbptm_matched_ptm_classes'] = [
+            ';'.join(c for c in order.loc[sr] if c in hit.loc[sr])
+            for sr in hit.index]
 
     # Same semantics as the iPTMnet annotation: exact matches (dist == 0)
     # also count as 'perhapse' (they are within the window by definition).
     near = m[m['dist'] <= window]
     if not near.empty:
         idx_min = near.groupby('site_row')['dist'].idxmin()
-        closest = near.loc[idx_min]
+        closest = (near.loc[idx_min]
+                   .sort_values(['site_row', 'dist'], kind='stable')
+                   .drop_duplicates('site_row', keep='first'))
         rows = closest['site_row'].to_numpy()
         sites.loc[rows, 'perhapse_in_dbPTM'] = True
         sites.loc[rows, 'perhapse_position_dbptm'] = \
             closest['dbptm_position'].astype(float).to_numpy()
-        sites.loc[rows, 'perhapse_ptm_type_dbptm'] = closest['dbptm_type'].to_numpy()
+        # The refined USER class (not the raw dbPTM label) — same semantics
+        # as the iPTMnet annotation, so both databases speak one vocabulary.
+        sites.loc[rows, 'perhapse_ptm_type_dbptm'] = [
+            _refined_class(d, s)
+            for d, s in zip(closest['dbptm_norm'], closest['norm_mod'])]
     return sites
 
 
@@ -524,33 +606,38 @@ def annotate_sites_with_dbptm(psm_df: pd.DataFrame,
                               max_workers: int = 10,
                               modification_col: str = 'Modification',
                               reference_label: str = 'reference',
-                              output_dir: str = None) -> pd.DataFrame:
+                              output_dir: str = None,
+                              canonical_mapper=None) -> pd.DataFrame:
     """Annotate unique modified sites with dbPTM experimental PTM sites.
 
-    Returns one row per unique (id_prot, position_in_protein,
-    modified_peptide_x) site of a NON-reference modification.
+    Returns one row per unique (id_prot, position_in_protein, Modification)
+    position of a NON-reference modification. Different modification types
+    at the same residue are annotated and counted separately, matching the
+    identification catalogue; peptides are observational detail only.
     """
-    keys = ['id_prot', 'position_in_protein', 'modified_peptide_x']
-    missing = [c for c in keys + [modification_col] if c not in psm_df.columns]
+    keys = ['id_prot', 'position_in_protein', modification_col]
+    missing = [c for c in keys if c not in psm_df.columns]
     if missing:
         raise KeyError(f"Required columns missing for dbPTM annotation: {missing}")
 
-    mod_mask = psm_df[modification_col] != reference_label
-    carry_cols = keys + [modification_col] + (
-        ['mod_AA'] if 'mod_AA' in psm_df.columns else [])
-    sites = (psm_df.loc[mod_mask, carry_cols]
-             .dropna(subset=['position_in_protein'])
-             .drop_duplicates(subset=keys)
-             .reset_index(drop=True))
+    # Keep modification type in the key: otherwise several PTMs at one
+    # residue collapse into a single annotation row and the position count
+    # becomes smaller than the catalogue count.
+    sites = aggregate_site_labels(psm_df, keys, modification_col,
+                                  reference_label)
     if sites.empty:
         logger.warning("No modified sites to annotate.")
         return pd.DataFrame()
 
-    sites['mods'], _mod_label = site_mod_labels(sites, modification_col)
-    sites['norm_mod'] = _mod_label.map(normalize_mod)
+    if canonical_mapper is None:
+        canonical_mapper = CanonicalCoordinateMapper.from_fasta(
+            fasta_file, sites['id_prot'].unique())
+    sites = canonical_mapper.annotate_frame(sites)
 
+    n_multi = int((sites['norm_mods'].map(len) > 1).sum())
     protein_ids = sites['id_prot'].unique()
-    logger.info(f"dbPTM annotation: {len(sites)} unique sites, "
+    logger.info(f"dbPTM annotation: {len(sites)} unique modification positions "
+                f"({n_multi} with several interpretation labels), "
                 f"{len(protein_ids)} proteins, window=+/-{window}")
 
     dbptm = fetch_dbptm_long(protein_ids, fasta_file, max_workers=max_workers,
@@ -561,7 +648,25 @@ def annotate_sites_with_dbptm(psm_df: pd.DataFrame,
                 f"perhapse={int(sites['perhapse_in_dbPTM'].sum())}, "
                 f"with any dbPTM record at position={int(sites['dbptm_ptm_types'].notna().sum())}")
 
-    return sites[['id_prot', 'position_in_protein', 'modified_peptide_x', 'mods',
-                  'in_dbPTM', 'dbptm_ptm_types', 'dbptm_pmids',
-                  'perhapse_in_dbPTM', 'perhapse_position_dbptm',
-                  'perhapse_ptm_type_dbptm']]
+    # ALL normalized classes of the site (primary first, ';'-joined): the
+    # secondary interpretations of multi-label sites must survive in the
+    # output file (same column as the iPTMnet annotation).
+    sites['all_ptm_classes'] = sites['norm_mods'].map(
+        lambda t: ';'.join(t) if t else None)
+
+    # dbPTM positions, including isoform-note records, are canonical.
+    sites['dbptm_coordinate_system'] = 'canonical'
+    # 'mods' (the first-seen label) and 'modified_peptide_x' (one arbitrary
+    # observation) are NOT exported: for multi-label sites they mislead —
+    # the site-level truth is all_ptm_classes, and the peptide is not part
+    # of the site identity (same convention as the iPTMnet annotation).
+    out_cols = ['id_prot', 'position_in_protein', modification_col,
+                'all_ptm_classes', 'in_dbPTM', 'dbptm_ptm_types',
+                'dbptm_matched_ptm_classes', 'dbptm_pmids',
+                'perhapse_in_dbPTM', 'perhapse_position_dbptm',
+                'perhapse_ptm_type_dbptm', 'dbptm_coordinate_system'] + COORDINATE_COLUMNS
+    if 'excluded' in sites.columns:
+        # exclude_modifications sites kept for the annotation (same column
+        # as the iPTMnet annotation).
+        out_cols.append('excluded')
+    return sites[out_cols]

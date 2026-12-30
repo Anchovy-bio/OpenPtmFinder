@@ -15,7 +15,7 @@ import glob
 import logging
 import os
 import re
-from typing import Dict, List, Optional, Sequence
+from typing import Dict, List, Optional
 
 import numpy as np
 import pandas as pd
@@ -143,8 +143,71 @@ def discriminant_score_threshold(scores, is_decoy, fdr_threshold: float,
     return float(s[good][-1]) if good.any() else None
 
 
-def _strip_mods_except(peptide: str, keep_regex: str) -> str:
-    """Keep amino-acid letters and only bracketed mods matching keep_regex."""
+# UniMod:21 monoisotopic mass. Sage normally keeps the modification mass
+# unchanged and reports precursor isotope_error separately, but some exports
+# encode isotope satellites directly in the peptide bracket. Accept both
+# representations numerically; charge and isotope_error are never filters.
+PHOSPHO_MASS = 79.966331
+ISOTOPE_MASS = 1.003355
+PHOSPHO_MASS_TOLERANCE = 0.02  # absolute mass tolerance in Da
+MAX_PHOSPHO_ISOTOPE = 3
+
+_MOD_BRACKET_RE = re.compile(r"\[([^\[\]]+)\]")
+_NUMERIC_MASS_RE = re.compile(
+    r"^[+-]?(?:\d+(?:[.,]\d*)?|[.,]\d+)(?:[eE][+-]?\d+)?\s*(?:Da)?$",
+    flags=re.IGNORECASE,
+)
+
+
+def _parse_numeric_mass(content) -> Optional[float]:
+    """Parse a numeric bracket mass without relying on its text formatting."""
+    if content is None or isinstance(content, (list, tuple, set, dict)):
+        return None
+    text = str(content).strip()
+    if not _NUMERIC_MASS_RE.fullmatch(text):
+        return None
+    try:
+        mass = float(text.replace(",", ".").rstrip("dDaA").strip())
+    except ValueError:
+        return None
+    return mass if np.isfinite(mass) else None
+
+
+def _is_phospho_mass(content,
+                     mass_tolerance: float = PHOSPHO_MASS_TOLERANCE) -> bool:
+    """True for phospho and +/- 13C isotope-satellite bracket masses."""
+    mass = _parse_numeric_mass(content)
+    if mass is None:
+        return False
+    n = int(round((mass - PHOSPHO_MASS) / ISOTOPE_MASS))
+    expected_mass = PHOSPHO_MASS + n * ISOTOPE_MASS
+    return (abs(n) <= MAX_PHOSPHO_ISOTOPE
+            and abs(mass - expected_mass) <= mass_tolerance)
+
+
+def phospho_peptide_mask(
+        peptides: pd.Series,
+        mass_tolerance: float = PHOSPHO_MASS_TOLERANCE) -> np.ndarray:
+    """
+    Boolean mask of peptides carrying at least one phospho mass bracket.
+
+    Matching is based on absolute mass error in Da, not on an exact string.
+    Signed/unsigned decimals, scientific notation, decimal commas and an
+    optional ``Da`` suffix are accepted. Other modification masses, including
+    TMT and carbamidomethyl, are ignored.
+    """
+    if not np.isfinite(mass_tolerance) or mass_tolerance < 0:
+        raise ValueError("mass_tolerance must be a finite non-negative number")
+    return peptides.fillna("").astype(str).map(
+        lambda p: any(
+            _is_phospho_mass(content, mass_tolerance=mass_tolerance)
+            for content in _MOD_BRACKET_RE.findall(p)
+        )
+    ).to_numpy(dtype=bool)
+
+
+def _strip_mods_except_phospho(peptide: str) -> str:
+    """Keep amino-acid letters and only phospho/isotope mass brackets."""
     s = str(peptide)
     out = []
     i = 0
@@ -159,7 +222,7 @@ def _strip_mods_except(peptide: str, keep_regex: str) -> str:
                 i += 1
                 continue
             content = s[i + 1:j]
-            if re.search(keep_regex, content):
+            if _is_phospho_mass(content):
                 out.append(s[i:j + 1])
             i = j + 1
         else:
@@ -168,20 +231,19 @@ def _strip_mods_except(peptide: str, keep_regex: str) -> str:
 
 
 def add_sage_peptide_columns(df: pd.DataFrame,
-                             peptide_col: str = "peptide",
-                             mod_keep_regex: str = r"\+79\.") -> pd.DataFrame:
+                             peptide_col: str = "peptide") -> pd.DataFrame:
     out = df.copy()
     if peptide_col not in out.columns:
         raise KeyError(f"Sage peptide column '{peptide_col}' not found.")
     out["peptide_clean"] = out[peptide_col].astype(str).str.replace(r"[^A-Z]", "", regex=True)
     out["peptide_phospho"] = out[peptide_col].astype(str).map(
-        lambda p: _strip_mods_except(p, mod_keep_regex))
+        _strip_mods_except_phospho)
     return out
 
 
-def _kept_mod_offsets(peptide_phospho: str, keep_regex: str) -> List[int]:
+def _phospho_mod_offsets(peptide_phospho: str) -> List[int]:
     """
-    Return offsets of kept modifications as the number of residues preceding
+    Return offsets of phospho modifications as the number of residues preceding
     the mod bracket. With 0-based protein start (seq.find), start + offset is
     the conventional 1-based protein position.
     """
@@ -199,7 +261,7 @@ def _kept_mod_offsets(peptide_phospho: str, keep_regex: str) -> List[int]:
             if j == -1:
                 break
             content = s[i + 1:j]
-            if re.search(keep_regex, content):
+            if _is_phospho_mass(content):
                 offsets.append(aa_count)
             i = j + 1
         else:
@@ -209,7 +271,6 @@ def _kept_mod_offsets(peptide_phospho: str, keep_regex: str) -> List[int]:
 
 def map_mod_positions(results: pd.DataFrame,
                       fasta_dict: Dict[str, str],
-                      mod_keep_regex: str = r"\+79\.",
                       all_proteins: bool = False,
                       mod_name: str = "Phospho") -> pd.DataFrame:
     """Map Sage modified peptides to protein positions without bracket-shift bugs."""
@@ -219,7 +280,7 @@ def map_mod_positions(results: pd.DataFrame,
         pep_ph = getattr(row, "peptide_phospho", None)
         if not clean_pep or not pep_ph:
             continue
-        offsets = _kept_mod_offsets(pep_ph, mod_keep_regex)
+        offsets = _phospho_mod_offsets(pep_ph)
         if not offsets:
             continue
         prot_ids = _split_proteins(getattr(row, "proteins", ""))
@@ -247,7 +308,15 @@ def map_mod_positions(results: pd.DataFrame,
 
 
 def samples_annotation_sage(full_df: pd.DataFrame, group_df_link: str) -> pd.DataFrame:
-    """Sage variant of sample annotation with dynamic TMT_groupN parsing."""
+    """Sage variant of sample annotation with dynamic TMT_groupN parsing.
+
+    The merge key is the file STEM (basename without extension) on both
+    sides: the PSM table carries full Sage filenames ('...fr03.mzML',
+    matching tmt.tsv), while grouping files are usually written with
+    extension-less stems ('...fr03') — matching on the raw strings would
+    silently leave every file unannotated. The original 'file_name' of the
+    PSM table is kept unchanged for the downstream steps.
+    """
     if full_df.empty:
         return full_df
     df = full_df.copy()
@@ -265,7 +334,20 @@ def samples_annotation_sage(full_df: pd.DataFrame, group_df_link: str) -> pd.Dat
     if "file_name" not in group_df.columns or "batch" not in group_df.columns:
         raise KeyError("Grouping file must contain 'file_name' and 'batch' columns.")
 
-    merged = df.merge(group_df, how="left", on="file_name")
+    def _stem_key(s) -> str:
+        return os.path.splitext(os.path.basename(str(s)))[0]
+
+    df["_merge_stem"] = df["file_name"].map(_stem_key)
+    group_df["_merge_stem"] = group_df["file_name"].map(_stem_key)
+    dup = group_df["_merge_stem"].duplicated()
+    if dup.any():
+        raise ValueError(
+            "Grouping file has duplicate file stems "
+            f"{sorted(group_df.loc[dup, '_merge_stem'].unique())[:5]} — "
+            "the file<->sample correspondence must be unambiguous.")
+    merged = df.merge(group_df.drop(columns=["file_name"]),
+                      how="left", on="_merge_stem")
+    merged = merged.drop(columns=["_merge_stem"])
     group_cols = [c for c in merged.columns if re.fullmatch(r"TMT_group\d+", str(c))]
     if not group_cols:
         raise KeyError("Grouping file must contain at least TMT_group1/TMT_group2 columns.")
@@ -298,15 +380,35 @@ def prepare_sage_phospho(sage_dir: str,
                          results_filename: str = "results.sage.tsv",
                          tmt_filename: str = "tmt.tsv",
                          intensity_prefix: str = "tmt_",
-                         fdr_method: str = "spectrum_peptide_q",
+                         fdr_method: str = "pooled_phospho",
                          score_column: str = "sage_discriminant_score",
                          decoy_regex: str = r"DECOY|rev_",
-                         mod_keep_regex: str = r"\+79\.",
                          mod_name: str = "Phospho",
-                         require_mod: bool = True,
-                         map_all_proteins: bool = False) -> pd.DataFrame:
+                         map_all_proteins: bool = False,
+                         min_hits_for_fdr_calc: int = 20) -> pd.DataFrame:
     """
     Build annotated_df for the Sage/enriched-PTM branch.
+
+    FDR schemes (fdr_method):
+      - 'pooled_phospho' (default): phospho PSMs are selected BEFORE FDR
+        estimation; their scores are pooled over ALL result folders and an
+        experiment-wide target-decoy q-value curve with the "+1" correction
+        (Levitsky et al., JPR 2017) is built for the phospho subgroup. The
+        subgroup gets its own curve when it has >= min_hits_for_fdr_calc PSMs
+        and >= 1 decoy, otherwise the transferred global (all-PSM) threshold
+        is used -- the same subgroup scheme as the pepXML branch
+        (Fu & Qian, MCP 2014).
+      - 'discriminant_score': pooled experiment-wide threshold computed on
+        ALL PSMs; the phospho subset is filtered after FDR, so the phospho
+        subgroup FDR itself is not controlled.
+      - 'spectrum_peptide_q': filter on Sage's own spectrum_q/peptide_q.
+        Valid experiment-wide only when Sage was run once over all files;
+        for per-file runs these are per-file q-values.
+
+    Phospho PSMs are always selected automatically by numeric bracket mass:
+    79.966331 Da and its +/- 13C isotope satellites (up to three, tolerance
+    0.02 Da). All charge states and Sage isotope_error values are eligible;
+    there is no user-supplied modification regex or require-mod switch.
 
     Output columns include: file_name, scannr, batch, TMT_group*, mix_channels,
     protein, position_in_protein, peptide (= modified peptide), peptide_clean,
@@ -319,36 +421,66 @@ def prepare_sage_phospho(sage_dir: str,
 
     fasta_dict = load_fasta_dict(fasta_file)
     all_mapped = []
-    fdr_method = str(fdr_method or "spectrum_peptide_q").strip().lower()
+    fdr_method = str(fdr_method or "pooled_phospho").strip().lower()
 
-    # Pass 1 (discriminant_score method only): pool the discriminant scores of
-    # ALL Sage runs to compute an experiment-wide q-value threshold. When Sage
+    # Pass 1 (pooled methods): pool the scores of ALL Sage runs and compute
+    # an experiment-wide q-value threshold with the "+1" correction. When Sage
     # is run file-by-file, its spectrum_q/peptide_q are per-file q-values and
-    # do not control the pooled FDR; the pooled threshold below restores
-    # experiment-wide control. Only the score and protein columns are read,
-    # so memory use stays tiny even for many large result files.
+    # do not control the pooled FDR; the pooled threshold restores
+    # experiment-wide control. For 'pooled_phospho' the phospho-containing
+    # PSMs are selected BEFORE FDR estimation and get their own target-decoy
+    # curve (transferred global threshold when the subgroup is too small) --
+    # the same subgroup scheme as the pepXML branch. Only the peptide, score
+    # and protein columns are read, so memory use stays tiny.
     discr_threshold = None
-    if fdr_method == "discriminant_score":
-        logger.info("Pass 1/2: pooling Sage discriminant scores for experiment-wide FDR...")
+    if fdr_method in ("pooled_phospho", "discriminant_score"):
+        logger.info("Pass 1/2: pooling Sage scores for experiment-wide FDR...")
         pooled_scores, pooled_decoy = [], []
+        phos_scores, phos_decoy = [], []
         for d in result_dirs:
             try:
+                usecols = ["peptide", score_column, "proteins"] \
+                    if fdr_method == "pooled_phospho" else [score_column, "proteins"]
                 slim = pd.read_csv(os.path.join(d, results_filename), sep="\t",
-                                   usecols=[score_column, "proteins"])
+                                   usecols=usecols)
             except Exception as e:
                 logger.warning(f"Cannot read scores from {d}: {e}")
                 continue
-            pooled_scores.append(pd.to_numeric(slim[score_column], errors="coerce").to_numpy(dtype=float))
-            pooled_decoy.append(slim["proteins"].astype(str).str.contains(
-                decoy_regex, case=False, regex=True).to_numpy(dtype=bool))
-        if pooled_scores:
+            s = pd.to_numeric(slim[score_column], errors="coerce").to_numpy(dtype=float)
+            dec = slim["proteins"].astype(str).str.contains(
+                decoy_regex, case=False, regex=True).to_numpy(dtype=bool)
+            pooled_scores.append(s)
+            pooled_decoy.append(dec)
+            if fdr_method == "pooled_phospho":
+                phos = phospho_peptide_mask(slim["peptide"])
+                phos_scores.append(s[phos])
+                phos_decoy.append(dec[phos])
+        if fdr_method == "pooled_phospho" and phos_scores:
+            ps = np.concatenate(phos_scores)
+            pdec = np.concatenate(phos_decoy)
+            finite = np.isfinite(ps)
+            n_phos = int(finite.sum())
+            n_phos_decoy = int(pdec[finite].sum())
+            if n_phos >= min_hits_for_fdr_calc and n_phos_decoy >= 1:
+                discr_threshold = discriminant_score_threshold(
+                    ps, pdec, fdr_threshold)
+                if discr_threshold is not None:
+                    logger.info(f"Phospho subgroup: {n_phos} PSMs ({n_phos_decoy} decoys) "
+                                f"-> own experiment-wide q-value curve.")
+                else:
+                    logger.warning("Phospho subgroup q-value curve cannot resolve the "
+                                   f"requested FDR {fdr_threshold}; trying the global curve.")
+        if discr_threshold is None and pooled_scores:
             discr_threshold = discriminant_score_threshold(
                 np.concatenate(pooled_scores), np.concatenate(pooled_decoy), fdr_threshold)
+            if discr_threshold is not None and fdr_method == "pooled_phospho":
+                logger.warning("Using the transferred global (all-PSM) threshold for the "
+                               "phospho subgroup (Fu & Qian, MCP 2014).")
         if discr_threshold is None:
-            logger.warning("Pooled discriminant-score FDR could not resolve the requested "
+            logger.warning("Pooled score-based FDR could not resolve the requested "
                            "threshold (too few decoys). No PSMs will pass this filter.")
         else:
-            logger.info(f"Pooled discriminant-score threshold at FDR {fdr_threshold}: "
+            logger.info(f"Pooled score threshold at FDR {fdr_threshold}: "
                         f"{discr_threshold:.4f}")
 
     for i, d in enumerate(result_dirs):
@@ -358,10 +490,14 @@ def prepare_sage_phospho(sage_dir: str,
             results["is_decoy"] = results["proteins"].astype(str).str.contains(
                 decoy_regex, case=False, regex=True)
 
-        if fdr_method == "discriminant_score":
+        if fdr_method in ("pooled_phospho", "discriminant_score"):
             if discr_threshold is None:
                 filtered = results.iloc[0:0].copy()
             else:
+                if fdr_method == "pooled_phospho":
+                    # The pass-1 FDR curve was estimated on phospho PSMs only,
+                    # so exactly this subgroup must be thresholded here.
+                    results = results[phospho_peptide_mask(results["peptide"])].copy()
                 filtered = results[(results[score_column] >= discr_threshold) &
                                    (~results["is_decoy"])].copy()
         else:
@@ -375,11 +511,11 @@ def prepare_sage_phospho(sage_dir: str,
                                    (results["peptide_q"] <= fdr_threshold) &
                                    (~results["is_decoy"])].copy()
 
-        filtered = add_sage_peptide_columns(filtered, peptide_col="peptide",
-                                            mod_keep_regex=mod_keep_regex)
-        if require_mod:
-            filtered = filtered[filtered["peptide_phospho"].astype(str).str.contains(
-                mod_keep_regex, regex=True, na=False)].copy()
+        # Phospho enrichment always analyses phospho PSMs.  Selection is
+        # numeric (79.966331 and isotope satellites), independent of charge,
+        # precursor isotope_error and the textual mass formatting.
+        filtered = filtered[phospho_peptide_mask(filtered["peptide"])].copy()
+        filtered = add_sage_peptide_columns(filtered, peptide_col="peptide")
         if filtered.empty:
             logger.warning(f"No PSMs left after filtering in {d}")
             continue
@@ -412,7 +548,6 @@ def prepare_sage_phospho(sage_dir: str,
     if "isotope_error" not in full_results.columns:
         full_results["isotope_error"] = 0
     mapped = map_mod_positions(full_results, fasta_dict,
-                               mod_keep_regex=mod_keep_regex,
                                all_proteins=map_all_proteins,
                                mod_name=mod_name)
     if mapped.empty:

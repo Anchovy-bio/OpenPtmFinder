@@ -274,8 +274,8 @@ def map_uniprot_ids(uniprot_ids, session=None, poll_interval=2.0,
             else:
                 mapping[old_id] = new_id
         if multi:
-            logger.warning(f"Demerged accessions with several current entries "
-                           f"(first kept): {multi}")
+            logger.warning(f"Demerged accessions with several current entries: "
+                           f"{len(multi)} proteins (first entry kept).")
         return mapping
     except Exception as e:
         raise RuntimeError(f"UniProt ID mapping unavailable: {e}") from e

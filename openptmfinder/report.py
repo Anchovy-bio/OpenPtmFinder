@@ -11,13 +11,12 @@ parquet layer under `<output_dir>/report_data/`:
     cataloque.parquet       — full identification catalogue (from cataloque.csv);
                               the master set of identified peptides/sites used
                               for the modification summaries and DB coverage
-    stat_results.parquet    — all final_stat_result_*.csv with a mod_family tag
+    stat_results.parquet    — final_stat_result_*.csv with family and method tags
     expr_corrected.parquet  — all expr_all_corrected_*.csv (site x sample)
 
-Both this module and the Dash interactive server (dash_server.py) read the
-parquet files first and fall back to the legacy CSV/pickle outputs, so the
-report can also be generated for older runs. The parquet files can equally be
-queried directly with DuckDB, e.g.:
+The report reads the parquet files first and falls back to the legacy
+CSV/pickle outputs, so it can also be generated for older runs. The parquet
+files can equally be queried directly with DuckDB, e.g.:
 
     SELECT * FROM 'report_data/stat_results.parquet' WHERE "adj.P.Val" < 0.05;
 
@@ -26,7 +25,8 @@ Report
 `generate_report(output_dir, ...)` renders ONE portable .html file (plotly.js
 and all table/volcano logic embedded — no CDN, no server) with:
 
-  - run summary cards (proteins / sites / modification types / hits);
+  - run summary cards (proteins / sites / native and unified modification
+    types / hits), unified PTM badges and calculation-method labels;
   - PTM landscape: identified (donut) and statistically tested (bar) sites
     per modification type, with a consistent per-modification color map;
   - differential analysis: volcano plot with CLIENT-SIDE controls
@@ -37,13 +37,15 @@ and all table/volcano logic embedded — no CDN, no server) with:
   - heatmap of the top differential sites (row z-scored);
   - per-protein modification landscape for the top significant proteins
     (lollipop plot + peptide-coverage track from FASTA);
+  - PTM site sharing: support-source bars and residue-adjusted co-occurrence
+    enrichment, with complete pair/site/statistics tables exported as CSV;
   - QC section: permutation validation table, n_PSM and precision
     distributions.
 
 Usage (standalone):
     python report.py -o <output_dir> [-f <protein_db.fasta>]
-                     [--plotlyjs inline|cdn] [--top-proteins 10]
-                     [--alpha 0.05] [--logfc 1.0]
+                     [--use-rescued-positions] [--plotlyjs inline|cdn]
+                     [--top-proteins 10] [--alpha 0.05] [--logfc 1.0]
 
 Python 3.10+ compatible.
 """
@@ -68,6 +70,21 @@ try:  # plotly >= 5/6
 except ImportError:  # very old plotly
     def _get_plotlyjs():
         return pio.get_plotlyjs()
+
+try:
+    from .annotation_barplot import (annotation_status_counts,
+                                     make_annotation_barplot)
+    from .crosstalk_barplot import (build_crosstalk_report,
+                                    export_crosstalk_tables,
+                                    save_crosstalk_svg)
+    from .ptm_annotation import normalize_mod_types
+except ImportError:  # standalone report.py
+    from annotation_barplot import (annotation_status_counts,
+                                    make_annotation_barplot)
+    from crosstalk_barplot import (build_crosstalk_report,
+                                   export_crosstalk_tables,
+                                   save_crosstalk_svg)
+    from ptm_annotation import normalize_mod_types
 
 logger = logging.getLogger(__name__)
 
@@ -98,6 +115,39 @@ def _tag_from_path(path: str, prefix: str) -> str:
     base = os.path.basename(path)
     m = re.match(re.escape(prefix) + r"(?P<method>.+?)_(?P<tag>.+)\.csv$", base)
     return m.group("tag") if m else base[:-4]
+
+
+_STAT_METHOD_PREFIXES = (
+    "site_robust", "peptide_robust", "peptide_median", "peptide_sum",
+    "median_plain", "aggregate", "median", "robust", "sum",
+)
+
+
+def _stat_method_from_path(path: str) -> str:
+    """Recover the calculation method, not the PTM/adjustment family."""
+    base = os.path.basename(path)
+    stem = (base[len("final_stat_result_"):-4]
+            if base.startswith("final_stat_result_") and base.endswith(".csv")
+            else "")
+    for method in _STAT_METHOD_PREFIXES:
+        if stem == method or stem.startswith(method + "_"):
+            return method
+    # Forward-compatible fallback for future site_* / peptide_* methods.
+    parts = stem.split("_")
+    if len(parts) > 2 and parts[0] in {"site", "peptide"}:
+        return "_".join(parts[:2])
+    return parts[0] if parts and parts[0] else "unknown"
+
+
+def _stat_methods(output_dir: str, stats: pd.DataFrame) -> list:
+    """Methods shown in Summary, recovered from current files and data cache."""
+    methods = set()
+    if stats is not None and not stats.empty and "stat_method" in stats.columns:
+        methods.update(stats["stat_method"].dropna().astype(str))
+    for path in glob.glob(os.path.join(output_dir, STAT_GLOB)):
+        if os.path.basename(path) != "final_stat_result_with_dbs.csv":
+            methods.add(_stat_method_from_path(path))
+    return sorted(method for method in methods if method and method != "unknown")
 
 
 def _parse_stat_results(df: pd.DataFrame) -> pd.DataFrame:
@@ -163,6 +213,7 @@ def _load_stat_results_csv(output_dir: str) -> pd.DataFrame:
         if family.endswith("_not_protein_adjusted"):
             family = family[:-len("_not_protein_adjusted")] + " (no protein adj.)"
         df["mod_family"] = family
+        df["stat_method"] = _stat_method_from_path(path)
         frames.append(df)
     if not frames:
         return pd.DataFrame()
@@ -402,19 +453,17 @@ def _sanitize_for_parquet(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def export_report_data(output_dir: str) -> dict:
-    """Consolidate pipeline outputs into the parquet data layer used by the
-    HTML report and the Dash interactive server.
+    """Consolidate pipeline outputs into the report's parquet data layer.
 
-    Returns a dict of written paths. Requires pyarrow; without it the report
-    and server transparently fall back to the CSV/pickle outputs, so this is
-    an optimization/consolidation step, not a hard dependency.
+    Returns a dict of written paths. Without pyarrow, the HTML report falls
+    back to the CSV/pickle outputs.
     """
     output_dir = os.path.abspath(output_dir)
     try:
-        import pyarrow  # noqa: F401
+        __import__("pyarrow")
     except ImportError:
         logger.warning("pyarrow is not installed; skipping the parquet data "
-                       "layer (report/interactive mode will read CSV/pickle). "
+                       "layer (the HTML report will read CSV/pickle). "
                        "Install with: pip install pyarrow")
         return {}
 
@@ -481,33 +530,200 @@ def mod_color_map(mods) -> dict:
     return {m: _MOD_PALETTE[i % len(_MOD_PALETTE)] for i, m in enumerate(mods)}
 
 
+def _normalized_ptm_labels(mod_type: pd.Series,
+                           mod_aa: pd.Series = None) -> pd.Series:
+    """Return the same normalized PTM classes used by the statistical branch."""
+    labels = mod_type.astype("string")
+    # CSV/parquet caches from older reports could retain the calculation
+    # method in the fallback family label (for example 'median_phospho').
+    labels = labels.str.replace(
+        r"^(?:(?:site|peptide)_robust|peptide_median|peptide_sum|aggregate|"
+        r"median_plain|median|sum|robust)_", "", regex=True)
+    normalized = normalize_mod_types(labels, mod_aa)
+    # The phospho-enrichment output tag is historically lowercase. Normalize
+    # it here as well, without changing any result tables or native pie labels.
+    normalized = normalized.mask(labels.str.strip().str.lower().eq("phospho"),
+                                 "Phosphorylation")
+    return normalized.astype("string")
+
+
+def _summary_modification_labels(ident: pd.DataFrame,
+                                 stats: pd.DataFrame) -> tuple:
+    """Return native and unified modification labels from one shared source.
+
+    Native labels lose only the ``@residue`` suffix. Unified labels additionally
+    collapse aliases through the shared PTM normalization. The full catalogue
+    remains the preferred source; statistical families are only a fallback.
+    """
+    if ident is not None and not ident.empty and "Modification" in ident.columns:
+        d = ident.loc[ident["Modification"].notna()
+                      & ident["Modification"].ne("reference")].copy()
+        raw = d["Modification"].astype("string")
+        native = raw.str.split("@").str[0].str.strip()
+        extracted_aa = raw.str.extract(r"@([A-Za-z])$", expand=False).str.upper()
+        if "mod_AA" in d.columns:
+            mod_aa = d["mod_AA"].astype("string").fillna(extracted_aa)
+        else:
+            mod_aa = extracted_aa
+    else:
+        d = stats.copy()
+        native = d["modification"].astype("string").str.replace(
+            r"^(?:(?:site|peptide)_robust|peptide_median|peptide_sum|aggregate|"
+            r"median_plain|median|sum|robust)_", "", regex=True)
+        native = native.str.replace(r" \(no protein adj\.\)$", "", regex=True)
+        native = native.str.replace(r"_unadjusted$", "", regex=True).str.strip()
+        mod_aa = (d["mod_AA"].astype("string")
+                  if "mod_AA" in d.columns else None)
+    unified = _normalized_ptm_labels(native, mod_aa)
+    valid = native.notna() & native.ne("")
+    native = native[valid]
+    unified = unified[valid]
+    unified = unified[unified.notna() & unified.ne("")]
+    return native, unified
+
+
+def _identification_site_table(ident: pd.DataFrame) -> pd.DataFrame:
+    """Build unique-coordinate identification records for both landscapes.
+
+    ``Mods`` preserves the native modification type (only the residue suffix
+    is removed). ``normalized_modification`` is used solely to recover PTM
+    classes for peptide-level common-pool results, whose site key contains no
+    modification label.
+    """
+    columns = ["id_prot", "position_in_protein", "Mods",
+               "normalized_modification"]
+    required = {"id_prot", "position_in_protein", "Modification"}
+    if ident is None or ident.empty or not required.issubset(ident.columns):
+        return pd.DataFrame(columns=columns)
+
+    d = ident.loc[ident["Modification"].notna()
+                  & (ident["Modification"] != "reference")].copy()
+    raw = d["Modification"].astype("string")
+    d["id_prot"] = d["id_prot"].astype("string").str.strip()
+    d["position_in_protein"] = (pd.to_numeric(d["position_in_protein"],
+                                              errors="coerce")
+                                .round().astype("Int64"))
+    # Native label for the pie: no aliases and no PTM-class normalization.
+    d["Mods"] = raw.str.split("@").str[0].str.strip()
+    extracted_aa = raw.str.extract(r"@([A-Za-z])$", expand=False).str.upper()
+    if "mod_AA" in d.columns:
+        mod_aa = d["mod_AA"].astype("string").fillna(extracted_aa)
+    else:
+        mod_aa = extracted_aa
+    d["normalized_modification"] = _normalized_ptm_labels(d["Mods"], mod_aa)
+    d = d.dropna(subset=columns)
+    d = d[(d["id_prot"] != "") & (d["Mods"] != "")
+          & (d["normalized_modification"] != "")]
+    return d[columns].drop_duplicates().reset_index(drop=True)
+
+
+def _primary_stat_results(stats: pd.DataFrame) -> pd.DataFrame:
+    """Keep primary result files and exclude sensitivity/fallback branches.
+
+    In whole-proteome runs the primary files contain the protein-adjusted
+    analysis. ``*_unadjusted.csv`` repeats the same reference-eligible sites
+    without correction, while ``*_not_protein_adjusted.csv`` is a separate
+    no/insufficient-reference estimand. Neither should inflate the headline
+    tested-site count or the landscape bar chart.
+    """
+    if stats is None or stats.empty or "mod_family" not in stats.columns:
+        return stats
+    family = stats["mod_family"].astype("string").str.strip()
+    excluded = (family.str.endswith("_unadjusted", na=False)
+                | family.str.endswith("_not_protein_adjusted", na=False)
+                | family.str.contains("no protein adj.", regex=False, na=False))
+    return stats.loc[~excluded].copy()
+
+
+def _tested_site_table(stats: pd.DataFrame,
+                       identification_sites: pd.DataFrame = None) -> pd.DataFrame:
+    """Return unique tested protein-position-normalized-PTM triples.
+
+    Pairwise contrasts, adjustment branches and calculation families are not
+    part of the key. Site-level results use their parsed coordinate;
+    peptide-level results use the exported ``position_in_protein`` annotation,
+    expanding semicolon-separated multi-site peptides before de-duplication.
+    """
+    columns = ["id_prot", "position_in_protein", "Mods"]
+    if stats is None or stats.empty or "site" not in stats.columns:
+        return pd.DataFrame(columns=columns)
+
+    d = stats.copy()
+    if not {"protein", "position", "modification"}.issubset(d.columns):
+        d = _parse_stat_results(d)
+    d["id_prot"] = d["protein"].astype("string").str.strip()
+
+    parsed_position = (d["position"] if "position" in d.columns
+                       else pd.Series(pd.NA, index=d.index))
+    exported_position = (d["position_in_protein"]
+                         if "position_in_protein" in d.columns
+                         else pd.Series(pd.NA, index=d.index))
+    position = parsed_position.astype("string")
+    use_exported = position.isna() & exported_position.notna()
+    position = position.mask(use_exported, exported_position.astype("string"))
+    d["_position_parts"] = position.map(
+        lambda value: str(value).split(";") if pd.notna(value) else [])
+    d = d.explode("_position_parts")
+    d["position_in_protein"] = (pd.to_numeric(d["_position_parts"],
+                                              errors="coerce")
+                                .round().astype("Int64"))
+
+    mod_aa = (d["mod_AA"].astype("string") if "mod_AA" in d.columns else None)
+    d["Mods"] = _normalized_ptm_labels(d["modification"], mod_aa)
+    d = d.dropna(subset=columns)
+    d = d[(d["id_prot"] != "") & (d["Mods"] != "")]
+
+    # A whole-proteome peptide-level common pool has only family='common'.
+    # Recover the actual normalized PTM class from identification coordinates;
+    # never display 'common' as if it were a modification type.
+    generic = d["Mods"].str.strip().str.lower().isin(
+        {"common", "common pool", "common_pool"})
+    specific = d.loc[~generic, columns].drop_duplicates()
+    recovered = pd.DataFrame(columns=columns)
+    if generic.any() and identification_sites is not None \
+            and not identification_sites.empty:
+        site_map = (identification_sites[
+            ["id_prot", "position_in_protein", "normalized_modification"]]
+            .rename(columns={"normalized_modification": "Mods"})
+            .drop_duplicates())
+        recovered = (d.loc[generic, ["id_prot", "position_in_protein"]]
+                     .drop_duplicates().merge(site_map, how="inner",
+                                              on=["id_prot", "position_in_protein"]))
+    unresolved = int(generic.sum()) if identification_sites is None \
+        or identification_sites.empty else 0
+    if unresolved:
+        logger.warning("PTM landscape: %d common-pool result rows have no "
+                       "coordinate-matched identification PTM type and are "
+                       "not counted as tested sites.", unresolved)
+    frames = [frame for frame in (specific, recovered) if not frame.empty]
+    if not frames:
+        return pd.DataFrame(columns=columns)
+    return (pd.concat(frames, ignore_index=True)
+            .drop_duplicates(columns).reset_index(drop=True))
+
+
 def ptm_landscape_figures(stats: pd.DataFrame, annot: pd.DataFrame,
                           colors: dict, cataloque: pd.DataFrame = None):
-    """Donut of identified mod types (unique sites) + bar of tested sites.
+    """Landscape plots with a shared protein-position-modification site key.
 
-    The identification summary is counted over the FULL catalogue
-    (cataloque.csv) when it is available: annotated_df is a filtered subset
-    of the catalogue and would undercount the identified sites. Falls back
-    to annotated_df when there is no catalogue (e.g. the Sage branch).
+    The identification summary uses the FULL catalogue when available and
+    preserves native, non-normalized labels. Tested sites use normalized PTM
+    classes from PRIMARY result files only and are de-duplicated across
+    contrasts. Unadjusted sensitivity and no-reference branches are excluded.
+    Annotated PSMs remain the identification fallback for runs without a
+    catalogue (e.g. Sage). Peptide-only records are not substitutes for sites.
     """
     figs = {}
 
     ident = annot
-    ident_src = "annotated PSMs"
     if (cataloque is not None and not cataloque.empty
             and "Modification" in cataloque.columns):
         ident = cataloque
-        ident_src = "identification catalogue"
+    identification_sites = _identification_site_table(ident)
 
-    if not ident.empty and "Modification" in ident.columns:
-        idf = ident[ident["Modification"] != "reference"].copy()
-        idf["Mods"] = idf["Modification"].astype(str).str.split("@").str[0]
-        if {"id_prot", "position_in_protein"} <= set(idf.columns):
-            idf = idf.dropna(subset=["position_in_protein"])
-            idf = idf.drop_duplicates(subset=["id_prot", "position_in_protein", "Mods"])
-        elif "peptide" in idf.columns:
-            # catalogue without protein coordinates: peptide-level fallback
-            idf = idf.drop_duplicates(subset=["peptide", "Mods"])
+    if not identification_sites.empty:
+        idf = identification_sites.drop_duplicates(
+            subset=["id_prot", "position_in_protein", "Mods"])
         counts = idf["Mods"].value_counts()
         top, other = counts.head(8), counts.iloc[8:]
         labels, values = list(top.index), list(top.values)
@@ -517,35 +733,65 @@ def ptm_landscape_figures(stats: pd.DataFrame, annot: pd.DataFrame,
             values.append(int(other.sum()))
             pie_colors.append("#94a3b8")
         figs["pie"] = go.Figure(go.Pie(
-            labels=labels, values=values, hole=0.45,
-            marker=dict(colors=pie_colors, line=dict(color="white", width=2)),
-            textinfo="percent", textposition="inside",
-            insidetextorientation="horizontal",
-            hovertemplate="%{label}: %{value} sites (%{percent})<extra></extra>"))
+            labels=labels, values=values, hole=0.50,
+            marker=dict(colors=pie_colors, line=dict(color="white", width=1.6)),
+            textinfo="percent", texttemplate="%{percent:.1%}",
+            textposition="inside", insidetextorientation="horizontal",
+            hovertemplate=("<b>%{label}</b><br>%{value:,} unique sites "
+                           "(%{percent:.1%})<extra></extra>")))
         figs["pie"].update_layout(
-            title="Identified modification sites by type<br>"
-                  f"<sup>unique protein-position sites, full {ident_src}</sup>",
+            title=dict(text="<b>Identified PTM sites</b><br>"
+                            "<sup>Unique sites · native modification labels</sup>",
+                       x=0.5, xanchor="center"),
             showlegend=True,
-            legend=dict(orientation="v", x=1.0, y=0.5,
-                        xanchor="left", yanchor="middle"),
-            uniformtext=dict(minsize=11, mode="hide"),
-            **{**_BASE_LAYOUT, "margin": dict(t=60, b=40, l=30, r=110)})
+            legend=dict(title=dict(text="<b>Native modification</b>"),
+                        orientation="v", x=1.0, y=0.5,
+                        xanchor="left", yanchor="middle", font=dict(size=11)),
+            uniformtext=dict(minsize=10, mode="hide"),
+            height=500,
+            **{**_BASE_LAYOUT,
+               "font": dict(family="Arial, sans-serif", size=12, color="#253247"),
+               "title_font": dict(size=18, color="#102a43"),
+               "margin": dict(t=100, b=35, l=25, r=125)})
+    else:
+        logger.warning("PTM landscape: identified sites require id_prot, "
+                       "position_in_protein and Modification; no peptide-level "
+                       "fallback is used.")
 
-    if not stats.empty:
-        tested = (stats.dropna(subset=["modification"])
-                  .drop_duplicates(subset=["mod_family", "site"])["modification"]
-                  .value_counts())
-        if not tested.empty:
-            figs["bar"] = go.Figure(go.Bar(
-                x=tested.index, y=tested.values,
-                marker_color=[colors.get(m, "#4361ee") for m in tested.index],
-                marker_line=dict(color="white", width=1),
-                text=tested.values, textposition="outside",
-                hovertemplate="%{x}: %{y} tested sites<extra></extra>"))
-            figs["bar"].update_layout(
-                title="Statistically tested sites per modification type",
-                xaxis_title="Modification", yaxis_title="Tested sites",
-                **_BASE_LAYOUT)
+    primary_stats = _primary_stat_results(stats)
+    protein_adjusted = bool(
+        "protein_adjusted" in primary_stats.columns
+        and _truthy(primary_stats["protein_adjusted"]).any())
+    tested_sites = _tested_site_table(primary_stats, identification_sites)
+    if not tested_sites.empty:
+        tested = tested_sites["Mods"].value_counts()
+        figs["bar"] = go.Figure(go.Bar(
+            x=tested.index, y=tested.values,
+            marker_color=[colors.get(m, "#4361ee") for m in tested.index],
+            marker_line=dict(color="white", width=0.8),
+            text=tested.values, texttemplate="%{text:,}", textposition="outside",
+            textfont=dict(size=12, color="#253247"),
+            hovertemplate=("<b>%{x}</b><br>%{y:,} unique tested sites"
+                           "<extra></extra>")))
+        heading = ("Protein-adjusted PTM sites" if protein_adjusted
+                   else "Statistically tested PTM sites")
+        figs["bar"].update_layout(
+            title=dict(text=f"<b>{heading}</b><br>"
+                            "<sup>Primary analysis · normalized PTM classes</sup>",
+                       x=0.5, xanchor="center"),
+            xaxis_title="<b>PTM class</b>",
+            yaxis_title="<b>Unique tested sites</b>",
+            showlegend=False, bargap=0.36, height=500,
+            **{**_BASE_LAYOUT,
+               "font": dict(family="Arial, sans-serif", size=12, color="#253247"),
+               "title_font": dict(size=18, color="#102a43"),
+               "margin": dict(t=100, b=85, l=75, r=30)})
+        figs["bar"].update_xaxes(
+            showgrid=False, zeroline=False, linecolor="#94a3b8",
+            tickangle=(-28 if len(tested) > 4 else 0), automargin=True)
+        figs["bar"].update_yaxes(
+            rangemode="tozero", showgrid=True, gridcolor="#e5e7eb",
+            zeroline=False, linecolor="#94a3b8", automargin=True)
     return figs
 
 
@@ -654,8 +900,8 @@ def single_protein_figure(prot: str, annot: pd.DataFrame, fasta_seqs: dict,
     covering that residue; hover shows the amino-acid letter, position and
     raw covering-peptide count. Empty when no FASTA is available.
 
-    Shared by the static report (top-K dropdown) and the Dash server
-    (arbitrary protein queried on the fly).
+    The static report renders the same landscape client-side for any selected
+    protein.
     """
     sub = annot[(annot["id_prot"].astype(str) == str(prot)) &
                 (annot["Modification"] != "reference")].copy()
@@ -1168,8 +1414,9 @@ def db_annotation_figures(db_ann: dict, colors: dict):
     """Figures summarizing how the identified sites map to the PTM databases.
 
     Returns an ordered dict of figures:
-      coverage — per-DB bars: exact matches and window (±7 aa) matches;
-      by_mod   — per modification type, % of sites known to each DB;
+      coverage — per-DB bars: exact and non-overlapping window-only matches;
+      by_mod   — per modification and DB, stacked exact / window-only /
+                 unannotated catalogue-site counts;
       signor   — SIGNOR effect-on-protein distribution (site- vs
                  protein-level evidence);
       regulators — top SIGNOR regulators acting on the measured sites;
@@ -1188,8 +1435,12 @@ def db_annotation_figures(db_ann: dict, colors: dict):
         if in_col not in df.columns:
             continue
         n = len(df)
-        ex = int(_truthy(df[in_col]).sum())
-        win = int(_truthy(df[perh_col]).sum()) if perh_col and perh_col in df.columns else 0
+        exact_mask = _truthy(df[in_col])
+        ex = int(exact_mask.sum())
+        # perhapse_in_* includes exact matches: show only the non-overlapping
+        # window-only category, otherwise exact sites are counted twice.
+        win = (int((_truthy(df[perh_col]) & ~exact_mask).sum())
+               if perh_col and perh_col in df.columns else 0)
         labels.append(db)
         exact.append(ex)
         window.append(win)
@@ -1204,50 +1455,36 @@ def db_annotation_figures(db_ann: dict, colors: dict):
             hovertemplate="%{x}: %{y} exact matches<extra></extra>"))
         if any(window):
             fig.add_trace(go.Bar(
-                x=labels, y=window, name="window match (±7 aa)",
+                x=labels, y=window, name="window-only match",
                 marker_color="#90be6d",
                 text=[f"{w} ({w / max(t, 1):.0%})" for w, t in zip(window, totals)],
                 textposition="outside",
                 hovertemplate="%{x}: %{y} window matches<extra></extra>"))
         fig.update_layout(
-            title="Identified sites found in the PTM databases<br>"
-                  "<sup>percentages are relative to all identified unique sites "
-                  "(full catalogue); window match = known PTM within ±7 residues</sup>",
+            title="Identified sites found in PTM databases<br>"
+                  "<sup>Exact matches and nearby compatible sites; percentages "
+                  "use all identified sites</sup>",
             barmode="group", yaxis_title="sites",
             legend=dict(orientation="h", y=1.14, x=0.5, xanchor="center"),
             **{**_BASE_LAYOUT, "margin": dict(t=110, b=50, l=70, r=30)})
         figs["coverage"] = fig
 
-    # ---- per modification type ----
-    mod_rates = {}
-    for db in present:
-        df = db_ann[db]
-        _, in_col, _ = DB_ANNOTATION_FILES[db]
-        if "mods" not in df.columns or in_col not in df.columns:
-            continue
-        g = df.groupby("mods")[in_col].agg(["count", lambda s: _truthy(s).mean()])
-        g.columns = ["n", "rate"]
-        mod_rates[db] = g
-    if mod_rates:
-        all_mods = pd.concat([g["n"] for g in mod_rates.values()])
-        top_mods = all_mods.groupby(level=0).sum().nlargest(8).index.tolist()
-        fig = go.Figure()
-        for db, g in mod_rates.items():
-            g = g.reindex(top_mods)
-            fig.add_trace(go.Bar(
-                x=top_mods, y=(g["rate"] * 100).round(1), name=db,
-                marker_color=_DB_COLORS.get(db, "#4361ee"),
-                customdata=g["n"].fillna(0).astype(int),
-                hovertemplate=("%{x} — " + db + ": %{y:.1f}% of %{customdata} "
-                               "sites<extra></extra>")))
-        fig.update_layout(
-            title="Database coverage by modification type<br>"
-                  "<sup>% of tested sites with an exact DB record</sup>",
-            barmode="group", yaxis_title="sites in DB (%)",
-            xaxis_title="Modification",
-            legend=dict(orientation="h", y=1.14, x=0.5, xanchor="center"),
-            **{**_BASE_LAYOUT, "margin": dict(t=110, b=50, l=70, r=30)})
+    # ---- per modification type: stacked, mutually exclusive evidence ----
+    # Current caches carry Modification as part of the position key; the
+    # shared implementation also reads class lists from older caches and
+    # keeps positions present in only one DB cache. Bars are split into exact,
+    # window-only and unannotated segments.
+    try:
+        status_counts = annotation_status_counts(
+            {db: db_ann[db] for db in ("iPTMnet", "dbPTM") if db in db_ann})
+        n_modifications = status_counts["Modification"].nunique()
+        height = max(540, min(720, 480 + 12 * n_modifications))
+        fig = make_annotation_barplot(status_counts, height=height)
+        fig.update_layout(width=None)
         figs["by_mod"] = fig
+    except ValueError as e:
+        logger.warning(f"Could not build the per-modification DB annotation "
+                       f"figure: {e}")
 
     # ---- SIGNOR: effect direction ----
     if "SIGNOR" in db_ann:
@@ -1329,8 +1566,8 @@ def db_annotation_figures(db_ann: dict, colors: dict):
                     marker_line=dict(color="white", width=0.5),
                     hovertemplate="%{x} PMIDs: %{y} sites<extra></extra>"))
                 fig.update_layout(
-                    title="dbPTM evidence depth — publications per site "
-                          "<sup>99th percentile cut</sup>",
+                    title="dbPTM evidence depth — publications per site<br>"
+                          "<sup>Display truncated at the 99th percentile</sup>",
                     xaxis_title="PMIDs supporting the site",
                     yaxis_title="sites",
                     **_BASE_LAYOUT)
@@ -1394,6 +1631,12 @@ h3 { color:var(--blue); font-size:1em; margin:24px 0 6px; }
 .card.c3 { background:linear-gradient(140deg,#7b2cbf,#9d4edd); }
 .card.c4 { background:linear-gradient(140deg,#d62828,#f3722c); }
 .badges { margin-top:14px; display:flex; gap:8px; flex-wrap:wrap; }
+.summary-block { margin-top:14px; }
+.summary-block .badges { margin-top:6px; }
+.summary-label { color:var(--navy); font-size:.82em; font-weight:700; }
+.summary-note { margin:12px 0 0; }
+.figure-caption { color:#526173; font-size:.86em; line-height:1.55;
+                  margin:10px 5px 0; max-width:1120px; }
 .badge { display:inline-block; padding:3px 11px; border-radius:999px; font-size:.78em;
          font-weight:600; background:#eef2f7; color:var(--navy); border:1px solid var(--line); }
 .badge-red { background:#fde8e9; color:var(--red); border-color:#f5c2c6; }
@@ -1794,8 +2037,14 @@ def generate_report(output_dir: str,
                     plotlyjs: str = "inline",
                     top_proteins: int = 10,
                     alpha: float = 0.05,
-                    logfc_thr: float = 1.0) -> str:
-    """Render the self-contained interactive HTML report. Returns its path."""
+                    logfc_thr: float = 1.0,
+                    crosstalk_use_rescued: bool = False) -> str:
+    """Render the self-contained interactive HTML report. Returns its path.
+
+    ``crosstalk_use_rescued`` must match ``iptmnet_rescue`` from the main run.
+    Without FASTA, site sharing remains available but uses the explicitly
+    unstratified calculation and Fisher exact tests.
+    """
     output_dir = os.path.abspath(output_dir)
     report_path = report_path or os.path.join(output_dir, "openptmfinder_report.html")
 
@@ -1817,39 +2066,66 @@ def generate_report(output_dir: str,
     # the full identification catalogue when it exists; the statistics
     # tables only cover the quantified/tested subset.
     ident = cataloque if (not cataloque.empty and "Modification" in cataloque.columns) else annot
+    identification_sites = _identification_site_table(ident)
+    stats_mod_aa = (stats["mod_AA"].astype("string")
+                    if "mod_AA" in stats.columns else None)
+    normalized_stats_mods = _normalized_ptm_labels(stats["modification"],
+                                                   stats_mod_aa)
 
-    colors = mod_color_map(pd.concat([
-        stats["modification"].dropna(),
-        ident["Modification"].dropna().astype(str).str.split("@").str[0]
-        if not ident.empty and "Modification" in ident.columns
-        else pd.Series(dtype=str)]).unique())
+    color_parts = [series for series in (
+        normalized_stats_mods.dropna(),
+        identification_sites["Mods"].dropna(),
+        identification_sites["normalized_modification"].dropna()
+    ) if not series.empty]
+    colors = mod_color_map(pd.concat(color_parts).unique() if color_parts else [])
 
     # ---- summary cards ----
     n_prot = stats["protein"].nunique()
-    n_sites = stats["site"].nunique()
-    n_mods = (ident.loc[ident["Modification"] != "reference", "Modification"]
-              .dropna().astype(str).str.split("@").str[0].nunique()
-              if not ident.empty and "Modification" in ident.columns
-              else stats["modification"].dropna().nunique())
+    # Headline sites and the tested-site landscape share the primary-analysis
+    # scope. Sensitivity and no-reference branches are not pooled into them.
+    primary_stats = _primary_stat_results(stats)
+    protein_adjusted_scope = bool(
+        "protein_adjusted" in primary_stats.columns
+        and _truthy(primary_stats["protein_adjusted"]).any())
+    n_sites = len(_tested_site_table(primary_stats, identification_sites))
+    native_mods, unified_mods = _summary_modification_labels(ident, stats)
+    n_mods_native = native_mods.nunique()
+    n_mods_unified = unified_mods.nunique()
     sig_hits = int(((stats["adj.P.Val"] < alpha) &
                     (stats["logFC"].abs() >= logfc_thr)).sum())
     n_contr = stats["contrast"].nunique()
-    card_data = [("Proteins", n_prot), ("Tested sites", n_sites),
-                 ("Modification types", n_mods), ("Contrasts", n_contr),
+    tested_label = ("Tested sites (protein-adjusted)" if protein_adjusted_scope
+                    else "Tested sites (primary analysis)")
+    card_data = [("Proteins", n_prot), (tested_label, n_sites),
+                 ("Modification types (native)", n_mods_native),
+                 ("Modification types (unified)", n_mods_unified),
+                 ("Contrasts", n_contr),
                  (f"Hits (adj.P&lt;{alpha}, |logFC|&ge;{logfc_thr})", sig_hits)]
     if not cataloque.empty and {"id_prot", "position_in_protein",
                                 "Modification"} <= set(cataloque.columns):
-        n_ident = (cataloque.loc[cataloque["Modification"] != "reference"]
-                   .dropna(subset=["position_in_protein"])
-                   .drop_duplicates(subset=["id_prot", "position_in_protein",
-                                            "Modification"])
-                   .shape[0])
+        n_ident = len(identification_sites.drop_duplicates(
+            subset=["id_prot", "position_in_protein", "Mods"]))
         card_data.insert(2, ("Identified sites (catalogue)", n_ident))
     cards = "".join(
         f'<div class="card c{i % 5}"><div class="num">{v}</div>'
         f'<div class="lbl">{k}</div></div>' for i, (k, v) in enumerate(card_data))
-    fam_badges = "".join(f'<span class="badge">{f}</span>'
-                         for f in sorted(stats["mod_family"].unique()))
+    mod_badges = "".join(f'<span class="badge">{_esc(str(mod))}</span>'
+                         for mod in sorted(unified_mods.unique()))
+    stat_methods = _stat_methods(output_dir, stats)
+    method_badges = "".join(f'<span class="badge">{_esc(method)}</span>'
+                            for method in stat_methods)
+    summary_details = (
+        '<div class="summary-block"><span class="summary-label">'
+        'Modification types (unified)</span>'
+        f'<div class="badges">{mod_badges}</div></div>'
+        + ('<div class="summary-block"><span class="summary-label">'
+           'Calculation methods</span>'
+           f'<div class="badges">{method_badges}</div></div>'
+           if method_badges else '')
+        + '<p class="note summary-note"><b>Native counts</b> — the number of '
+          'distinct modification labels before unification. '
+          '<b>Unified counts</b> — the number of PTM classes after equivalent '
+          'modification labels are combined.</p>')
     sections, nav = [], []
 
     def add(sec_id, title, body):
@@ -1858,14 +2134,20 @@ def generate_report(output_dir: str,
             nav.append((sec_id, title.split(" (")[0]))
 
     add("summary", "Summary",
-        f'<div class="cards">{cards}</div>'
-        f'<div class="badges">{fam_badges}</div>')
+        f'<div class="cards">{cards}</div>{summary_details}')
 
     # ---- PTM landscape ----
     land_figs = ptm_landscape_figures(stats, annot, colors, cataloque=cataloque)
     if land_figs:
         body = '<div class="fig-row">' + "".join(
             _fig_div(f, f"land_{k}") for k, f in land_figs.items()) + "</div>"
+        tested_note = ("Only the primary <b>protein-adjusted</b> results "
+                       "contribute to tested sites." if protein_adjusted_scope
+                       else "Only primary-analysis results contribute to "
+                            "tested sites.")
+        body += ('<p class="figure-caption"><b>Native modification labels</b> '
+                 'are the original catalogue terms. <b>Normalized PTM '
+                 'classes</b> combine equivalent terms. ' + tested_note + '</p>')
         add("landscape", "PTM landscape", body)
 
     # ---- differential analysis: volcano + synced DE-sites table ----
@@ -1892,10 +2174,8 @@ def generate_report(output_dir: str,
 </div>
 <div id="volcano_plot" class="plot"></div>
 <h3>Differentially expressed sites</h3>
-<p class="note">Only sites passing the cutoffs above (the red volcano points)
-are listed — the table stays in sync with the family / contrast / adj.P /
-|logFC| selection. Click a column header to sort. Full statistics for all
-tested sites remain in the final_stat_result_*.csv files.</p>
+<p class="note">Red points and the table show sites passing the selected
+adjusted-P and |log2FC| thresholds.</p>
 <div class="table-controls">
   <input id="deSearch" type="search" placeholder="Search in DE sites&hellip;">
   <select id="dePageSize" title="Rows per page"><option>10</option>
@@ -1924,18 +2204,14 @@ tested sites remain in the final_stat_result_*.csv files.</p>
     prot_json = protein_site_payload(annot, stats, fasta_seqs, colors,
                                      alpha=alpha, logfc_thr=logfc_thr)
     if prot_json is not None:
-        n_prots = int(annot["id_prot"].astype(str).nunique())
         prot_note = "" if fasta_seqs else (
-            '<p class="note">Peptide-coverage bar disabled: no FASTA provided '
-            '(--fasta).</p>')
+            '<p class="note">Peptide coverage is unavailable without protein '
+            'sequences.</p>')
         prot_body = f"""
-<p class="note">Lollipop plot: PSM count per modified position (color =
-modification type, red rim = passes adj.P&lt;{alpha} and
-|log2FC|&ge;{logfc_thr} in at least one contrast; hover shows per-contrast
-statistics). Full-length bar below: every residue of the protein colored by
-peptide coverage — the fraction of PSMs whose peptide covers that residue
-(grey = not covered). All <b>{n_prots}</b> identified proteins are embedded:
-pick one of the top-significant or type any protein id.</p>
+<p class="note">Point size shows PSM support at each modified residue; colors
+distinguish modification types. A red outline marks sites passing
+adj.P&lt;{alpha} and |log2FC|&ge;{logfc_thr} in at least one contrast.
+The lower track shows peptide coverage along the protein.</p>
 {prot_note}
 <div class="controls">
   <label>Top significant <select id="protQuick"></select></label>
@@ -1952,30 +2228,119 @@ pick one of the top-significant or type any protein id.</p>
     db_figs = db_annotation_figures(db_ann, colors)
     if db_figs:
         missing = [db for db in DB_ANNOTATION_FILES if db not in db_ann]
-        miss_note = (f'<p class="note">No site-level cache found for: '
-                     f'{", ".join(missing)} — the annotation step was not run '
-                     f'or produced no results for these databases.</p>'
-                     if missing else "")
+        miss_note = (f'<p class="note">Annotation is unavailable for: '
+                     f'{", ".join(missing)}.</p>' if missing else "")
         rows = []
-        for chunk in (("coverage", "by_mod"), ("signor", "regulators"),
-                      ("dbptm_evidence",)):
+        # The per-modification plot needs the full row width; database names
+        # live in its legend rather than being squeezed into repeated x labels.
+        for chunk in (("by_mod",), ("coverage", "signor"),
+                      ("regulators", "dbptm_evidence")):
             divs = [_fig_div(db_figs[k], f"db_{k}") for k in chunk if k in db_figs]
             if divs:
                 rows.append('<div class="fig-row">' + "".join(divs) + "</div>")
-        add("dbs", "Database annotation", miss_note + "".join(rows))
+        annotation_note = ('<p class="figure-caption"><b>Window-only match</b> '
+                           'is a compatible PTM near, rather than exactly at, '
+                           'the identified residue.</p>')
+        add("dbs", "Database annotation",
+            miss_note + "".join(rows) + annotation_note)
+
+    # ---- PTM site sharing (study and database support at the same residue) ----
+    crosstalk_summary = None
+    cache_names = ("iptmnet_positions.csv", "dbptm_positions.csv")
+    if any(os.path.isfile(os.path.join(output_dir, name))
+           for name in cache_names):
+        try:
+            residue_aware = bool(fasta_file)
+            ct = build_crosstalk_report(
+                output_dir, use_rescued=crosstalk_use_rescued,
+                fasta_file=fasta_file, residue_aware=residue_aware,
+                fdr_alpha=alpha)
+            export_crosstalk_tables(ct, output_dir)
+            co_stats = ct["co_stats"]
+            n_significant = (int(co_stats["significant"].sum())
+                             if co_stats is not None and not co_stats.empty else 0)
+            crosstalk_summary = {
+                "n_sites": ct["n_sites"],
+                "n_pairs": int(len(ct["pairs"])),
+                "n_significant_pairs": n_significant,
+                "residue_aware": residue_aware,
+                "use_rescued": crosstalk_use_rescued,
+            }
+
+            n = ct["n_sites"]
+            parts = [
+                '<div class="badges">'
+                f'<span class="badge">Study sites: {n["study"]}</span>'
+                f'<span class="badge">Database sites: {n["db"]}</span>'
+                f'<span class="badge">Sites in both: {n["both"]}</span>'
+                f'<span class="badge">All class pairs: {len(ct["pairs"])}</span>'
+                f'<span class="badge">BH-significant pairs: {n_significant}</span>'
+                '</div>',
+                '<p class="note"><b>Site sharing</b> is the observation of '
+                'different PTM classes at the same residue. It does not '
+                'demonstrate simultaneous modification of one molecule or '
+                'functional cross-talk. Database support requires an exact '
+                'site match.</p>',
+            ]
+            if residue_aware:
+                parts.append(
+                    '<p class="note">Expected sharing accounts for residue '
+                    'composition. Pairwise associations use residue-adjusted '
+                    f'tests with BH correction (q &lt; {alpha}).</p>')
+            else:
+                parts.append(
+                    '<p class="note">Residue adjustment was not applied; '
+                    'pairwise Fisher tests use pooled counts with BH '
+                    f'correction (q &lt; {alpha}).</p>')
+
+            parts.append('<h3>Support for PTM-class pairs</h3>')
+            if ct["fig"] is not None:
+                parts.append(
+                    f'<p class="note">Shown pairs have study support and at '
+                    f'least {ct["min_count"]} supporting sites. Colors '
+                    'distinguish study-only, database-only and shared support.</p>')
+                parts.append(_fig_div(ct["fig"], "crosstalk_pairs_plot"))
+                support_svg = save_crosstalk_svg(
+                    ct["pairs_plot"],
+                    os.path.join(output_dir,
+                                 "crosstalk_ptm_class_pairs_support.svg"))
+                if support_svg:
+                    crosstalk_summary["support_svg"] = support_svg
+                    logger.info("PTM-class pair support plot saved as SVG: %s",
+                                support_svg)
+            else:
+                parts.append(
+                    f'<p class="note">No pair has study support and at least '
+                    f'{ct["min_count"]} supporting sites.</p>')
+
+            parts.append('<h3>Observed site-sharing enrichment</h3>')
+            if ct["fig_enrichment"] is not None:
+                parts.append(
+                    '<p class="note">Color shows log2 enrichment of observed '
+                    'sharing over expectation. Displayed cells require at '
+                    f'least {ct["min_enrichment_count"]} shared '
+                    f'{"site" if ct["min_enrichment_count"] == 1 else "sites"} and '
+                    f'|log2 lift| ≥ {ct["min_enrichment"]}.</p>')
+                parts.append(_fig_div(
+                    ct["fig_enrichment"], "crosstalk_enrichment_plot"))
+            else:
+                parts.append(
+                    '<p class="note">No site pair passed the display '
+                    'thresholds.</p>')
+            add("crosstalk", "PTM site sharing", "".join(parts))
+        except (OSError, ValueError, KeyError) as e:
+            logger.warning(f"Could not build the PTM site-sharing section: {e}")
 
     # ---- SIGNOR causal network (embedded, fully offline) ----
     signor_iframe = signor_network_iframe(output_dir)
     if signor_iframe:
         add("signor", "SIGNOR causal network",
-            '<p class="note">Causal PTM-centric view from SIGNOR: large round '
-            'nodes are proteins measured in the experiment (green/red = '
-            'significantly up-/down-regulated, grey = not significant), small '
-            'diamonds are SIGNOR regulators; green/red edges = '
-            'activation/inhibition (solid = direct on a measured site, dashed '
-            '= indirect). Hover nodes and edges for details. The same network '
-            'is saved as <b>signor_network.html</b> in the output directory '
-            '(open it for a full-screen view).</p>' + signor_iframe)
+            '<p class="note">The default view shows differentially expressed '
+            'measured sites. Circles are measured proteins; diamonds are '
+            'SIGNOR regulators. Node colors indicate up-, down- or '
+            'mixed-direction regulation; edge colors indicate activation, '
+            'inhibition or an unknown effect. Hover for site-level evidence.</p>'
+            + signor_iframe)
 
     # ---- QC ----
     qc_parts = []
@@ -1989,21 +2354,17 @@ pick one of the top-significant or type any protein id.</p>
     nc = null_calibration_figure(perm_pvals)
     if nc is not None:
         qc_parts.append("<h3>Null p-value calibration</h3>" +
-                        '<p class="note">Pooled raw p-values from the '
-                        'permuted (label-shuffled) datasets, which contain no '
-                        'real signal by construction: a flat histogram at the '
-                        'dashed uniform-expectation line means the testing '
-                        'procedure controls Type I error.</p>' +
+                        '<p class="note">Null p-values are obtained after '
+                        'label permutation. An approximately uniform '
+                        'distribution indicates calibrated Type I error '
+                        'control.</p>' +
                         _fig_div(nc, "qc_null_calib"))
     si = spikein_figure(spk)
     if si is not None:
         qc_parts.append("<h3>Spike-in sensitivity</h3>" +
-                        '<p class="note">A known log2FC was added to a random '
-                        'fraction of sites on top of the permuted null and '
-                        'the same pipeline was re-run: the left panel is the '
-                        'recovery rate (power) vs the spiked effect size, the '
-                        'right panel the mean number of false positives among '
-                        'non-spiked sites.</p>' +
+                        '<p class="note">Known effects are added to a subset '
+                        'of sites. Recovery rate shows sensitivity; false '
+                        'positives among unaffected sites show specificity.</p>' +
                         _fig_div(si, "qc_spikein"))
     ph = pvalue_histogram_figure(stats)
     if ph is not None:
@@ -2044,9 +2405,15 @@ pick one of the top-significant or type any protein id.</p>
         "n_stat_files": len([p for p in glob.glob(os.path.join(output_dir, STAT_GLOB))
                              if os.path.basename(p) != "final_stat_result_with_dbs.csv"]),
         "mod_families": sorted(stats["mod_family"].unique().tolist()),
+        "stat_methods": stat_methods,
+        "n_modification_types_native": int(n_mods_native),
+        "n_modification_types_unified": int(n_mods_unified),
         "contrasts": sorted(stats["contrast"].dropna().unique().tolist()),
         "n_tested_sites": int(n_sites),
+        "tested_sites_scope": ("primary_protein_adjusted"
+                               if protein_adjusted_scope else "primary_analysis"),
         "n_significant_hits": sig_hits,
+        "crosstalk": crosstalk_summary,
     }
     with open(os.path.join(output_dir, "report_manifest.json"), "w",
               encoding="utf-8") as fh:
@@ -2063,7 +2430,11 @@ def main():
     ap.add_argument("-r", "--report", default=None, help="Report file path "
                     "(default: <output_dir>/openptmfinder_report.html)")
     ap.add_argument("-f", "--fasta", default=None,
-                    help="Protein FASTA for the peptide-coverage track.")
+                    help="Protein FASTA for peptide coverage and residue-adjusted "
+                         "PTM site-sharing analysis.")
+    ap.add_argument("--use-rescued-positions", action="store_true",
+                    help="Use rescued coordinates in PTM site sharing; must match "
+                         "iptmnet_rescue from the main run (default: original).")
     ap.add_argument("--plotlyjs", choices=["inline", "cdn"], default="inline",
                     help="'inline' embeds plotly.js for a fully offline report "
                     "(larger file); 'cdn' needs internet but is compact.")
@@ -2077,7 +2448,8 @@ def main():
     path = generate_report(args.output_dir, report_path=args.report,
                            fasta_file=args.fasta, plotlyjs=args.plotlyjs,
                            top_proteins=args.top_proteins,
-                           alpha=args.alpha, logfc_thr=args.logfc)
+                           alpha=args.alpha, logfc_thr=args.logfc,
+                           crosstalk_use_rescued=args.use_rescued_positions)
     print(path)
 
 

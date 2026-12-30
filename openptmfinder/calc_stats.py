@@ -15,10 +15,10 @@ from statsmodels.stats.multitest import multipletests
 
 try:
     from .functions import (drop_duplicates_list_safe, normalize_tmt_token,
-                            tmt_label_ordinal_map)
+                            tmt_label_ordinal_map, tmt_normalization)
 except ImportError:  # standalone (non-package) use
     from functions import (drop_duplicates_list_safe, normalize_tmt_token,
-                           tmt_label_ordinal_map)
+                           tmt_label_ordinal_map, tmt_normalization)
 
 # Configure logger
 logging.basicConfig(
@@ -36,6 +36,29 @@ logger = logging.getLogger(__name__)
 MIN_DF_UNMODERATED = 3.0
 
 
+CALCULATION_METHOD_ALIASES = {
+    'aggregate': 'site_robust',
+    'median': 'peptide_robust',
+    'median_plain': 'peptide_median',
+    'sum': 'peptide_sum',
+    'site_robust': 'site_robust',
+    'peptide_robust': 'peptide_robust',
+    'peptide_median': 'peptide_median',
+    'peptide_sum': 'peptide_sum',
+}
+CALCULATION_METHODS = frozenset(CALCULATION_METHOD_ALIASES.values())
+
+
+def normalize_calculation_method(method: str) -> str:
+    """Return the canonical aggregation method name."""
+    value = str(method).strip().lower()
+    value = CALCULATION_METHOD_ALIASES.get(value, value)
+    if value not in CALCULATION_METHODS:
+        choices = ', '.join(sorted(CALCULATION_METHODS))
+        raise ValueError(f"Unknown calculating_method={method!r}; choose one of: {choices}")
+    return value
+
+
 def _pos_to_str(series: pd.Series) -> pd.Series:
     """Safe conversion of position column to string (NaN -> '<NA>')."""
     return pd.to_numeric(series, errors="coerce").astype("Int64").astype(str)
@@ -43,17 +66,80 @@ def _pos_to_str(series: pd.Series) -> pd.Series:
 
 def _attach_mod_aa(psm_stats: pd.DataFrame, df: pd.DataFrame,
                    group_cols: list) -> pd.DataFrame:
-    """Attach the first non-null amino-acid label ('mod_AA') per group.
+    """Attach all distinct non-null amino-acid labels per result group.
 
     The analysis is type-level: the amino acid is NOT part of any grouping
     or site key, it is carried along purely as a result annotation column.
+    Multiple modified residues in one peptide are preserved as ``S;T``.
     No-op when the input table has no 'mod_AA' column.
     """
     if 'mod_AA' not in df.columns:
         return psm_stats
+
+    def _format_residues(values) -> Any:
+        unique = sorted({str(v) for v in values if pd.notna(v) and str(v)})
+        if not unique:
+            return pd.NA
+        return unique[0] if len(unique) == 1 else ';'.join(unique)
+
     aa = (df.loc[df['mod_AA'].notna()]
-          .groupby(group_cols)['mod_AA'].first().reset_index())
+          .groupby(group_cols)['mod_AA'].agg(_format_residues).reset_index())
     return psm_stats.merge(aa, on=group_cols, how='left')
+
+
+def _median_site_position_annotation(df: pd.DataFrame) -> pd.DataFrame:
+    """Build the position annotation for peptide-level median-family results.
+
+    Median/median_plain/sum aggregate by (protein, peptide), not by position.
+    A result therefore usually has one position, but a peptide carrying several
+    modified residues can legitimately have several. Preserve all of them in
+    ascending order as ``101;105`` instead of silently choosing an arbitrary
+    coordinate. The aggregation and statistical model are unaffected.
+    """
+    if not {'site', 'position_in_protein'}.issubset(df.columns):
+        return pd.DataFrame(columns=['site', 'position_in_protein'])
+    pos = df[['site', 'position_in_protein']].copy()
+    pos['position_in_protein'] = (pd.to_numeric(pos['position_in_protein'],
+                                                 errors='coerce')
+                                  .round().astype('Int64'))
+    pos = pos.dropna(subset=['site', 'position_in_protein']).drop_duplicates()
+    if pos.empty:
+        return pd.DataFrame(columns=['site', 'position_in_protein'])
+
+    def _format_positions(values) -> Any:
+        unique = sorted({int(v) for v in values})
+        if len(unique) == 1:
+            return unique[0]
+        return ';'.join(map(str, unique))
+
+    return (pos.groupby('site', sort=False)['position_in_protein']
+            .agg(_format_positions).reset_index())
+
+
+def _protein_reference_export(unmod_df: pd.DataFrame,
+                              long_un: pd.DataFrame) -> pd.DataFrame:
+    """Export the exact protein-abundance values and reference evidence used.
+
+    One row is returned per protein and sample. Peptide/PSM counts are computed
+    on the same reference rows passed to the aggregation, after all preceding
+    filtering and de-duplication, and are joined by protein and batch.
+    """
+    columns = ['protein', 'batch', 'sample', 'protein_abundance_log2',
+               'reference_n_peptides', 'reference_n_psms', 'reference_peptides']
+    if unmod_df.empty or long_un.empty:
+        return pd.DataFrame(columns=columns)
+
+    abundance = long_un.loc[
+        ~long_un['channel'].str.endswith(('_var', '_prec')),
+        ['protein', 'batch', 'sample', 'value']
+    ].rename(columns={'value': 'protein_abundance_log2'})
+    counts = (unmod_df.groupby(['protein', 'batch'], sort=False, as_index=False)
+              .agg(reference_n_peptides=('peptide', pd.Series.nunique),
+                   reference_n_psms=('peptide', 'size'),
+                   reference_peptides=(
+                       'peptide',
+                       lambda s: ';'.join(sorted({str(v) for v in s.dropna()})))))
+    return abundance.merge(counts, on=['protein', 'batch'], how='left')[columns]
 
 
 def _estimate_k_shrink(vars_, counts_local, floor=2.0, ceil=200.0, winsor_q=(0.05, 0.95)):
@@ -61,7 +147,19 @@ def _estimate_k_shrink(vars_, counts_local, floor=2.0, ceil=200.0, winsor_q=(0.0
     Estimate prior degrees of freedom k (analogous to limma's d0)
     from the distribution of log-variances using method of moments.
 
-    Var(log s^2) = trigamma(k/2) + trigamma(df/2)  (Smyth 2004, fitFDist).
+    Var(log s^2_g) = trigamma(k/2) + trigamma(df_g/2)  (Smyth 2004, fitFDist),
+
+    so the moment equation is
+
+        trigamma(k/2) = Var_winsorized(log s^2) - mean_g trigamma(df_g/2).
+
+    The sampling term is the MEAN of the per-group trigammas, not the
+    trigamma of the mean df: trigamma is convex, so
+    trigamma(mean df / 2) <= mean trigamma(df / 2) (Jensen), and with the
+    heterogeneous ICC-deflated effective counts used here the difference is
+    large. Using the trigamma of the mean underestimates the sampling part,
+    attributes too much of Var(log s^2) to the prior and biases k downward
+    (too little shrinkage).
     """
     mask = np.isfinite(vars_) & (vars_ > 0) & (counts_local >= 3)
     if mask.sum() < 5:
@@ -72,20 +170,30 @@ def _estimate_k_shrink(vars_, counts_local, floor=2.0, ceil=200.0, winsor_q=(0.0
     log_var_w = np.clip(log_var, lo, hi)
 
     df_obs = counts_local[mask] - 1
-    df_mean = float(np.mean(df_obs))
+    sampling_part = float(np.mean(polygamma(1, df_obs / 2.0)))
 
     var_log = float(np.var(log_var_w, ddof=1))
 
     def obj(k):
         if k <= 0:
             return np.inf
-        return polygamma(1, k / 2.0) + polygamma(1, df_mean / 2.0) - var_log
+        return polygamma(1, k / 2.0) + sampling_part - var_log
 
     try:
         k_est = brentq(obj, floor, ceil)
     except ValueError:
-        # var_log outside feasible range — clamp to boundary
-        k_est = ceil if obj(floor) < 0 else floor
+        # obj(k) is monotone DECREASING in k (trigamma decreases), so a
+        # same-sign failure of brentq means the root lies OUTSIDE
+        # [floor, ceil]:
+        #   obj(floor) < 0  -> var_log exceeds the sampling variance
+        #     reachable at k = floor; the root is below floor (maximally
+        #     heterogeneous variances) -> clamp DOWN to floor (weakest
+        #     shrinkage);
+        #   obj(floor) > 0  -> then obj(ceil) > 0 too; the root is above
+        #     ceil (variances more homogeneous than the sampling noise,
+        #     i.e. no detectable heterogeneity) -> clamp UP to ceil
+        #     (strongest shrinkage).
+        k_est = floor if obj(floor) < 0 else ceil
     return float(k_est)
 
 
@@ -271,7 +379,7 @@ def _estimate_icc_rough(grouped, channel_cols):
 def bayesian_site_aggregation(
     group: pd.DataFrame,
     global_batch: dict,
-    method: str = 'aggregate',
+    method: str = 'site_robust',
     type_experiment: str = 'phospho enrichment',
     k_shrink: float = None,
     channel_cols: list = None,
@@ -308,12 +416,14 @@ def bayesian_site_aggregation(
         tau^2 component through the weights); precision kept consistent
         with the (floored) variance on output
     """
+    if method != 'protein':
+        method = normalize_calculation_method(method)
     if not channel_cols:
         return pd.Series(dtype=float)
 
     if 'batch' in group.columns:
         batch = int(group['batch'].iloc[0])
-    elif method in ('median', 'protein'):
+    elif method in ('peptide_robust', 'protein'):
         # median: (batch, peptide[, protein]); protein: (batch, protein)
         batch = int(group.name[0])
     else:
@@ -321,12 +431,12 @@ def bayesian_site_aggregation(
         batch = int(group.name[-1])
 
     # --- grouping keys ---
-    if method in ('aggregate', 'protein'):
+    if method in ('site_robust', 'protein'):
         if type_experiment == 'phospho enrichment':
             psm_cols = ["peptide", "charge", "isotope_error"]
         else:
             psm_cols = ["peptide", "charge"]
-    elif method == 'median':
+    elif method == 'peptide_robust':
         if type_experiment == 'phospho enrichment':
             psm_cols = ["charge", "isotope_error"]
         else:
@@ -462,7 +572,7 @@ def bayesian_site_aggregation(
             # ('\x1f'-joined stringified site-key columns)
             if method == 'protein':
                 sk = ['protein']
-            elif method == 'aggregate':
+            elif method == 'site_robust':
                 sk = (['protein', 'position_in_protein']
                       if type_experiment == 'phospho enrichment'
                       else ['Modification', 'protein', 'position_in_protein'])
@@ -541,31 +651,142 @@ def bayesian_site_aggregation(
     return pd.concat([out, var_series, prec_series])
 
 
-def build_expression_noagg(df: pd.DataFrame, method: str = "aggregate",
+def _sum_agg_channels(group: pd.DataFrame, channel_cols: list) -> pd.Series:
+    """LEGACY fallback: sum of back-transformed *_norm values per channel.
+
+    Only valid when the *_norm values are plain log2 intensities (median
+    normalization without a bridge): then 2**x = I * K_ch with a per-channel
+    constant K_ch, so the sum is a channel-scaled intensity sum. With GIS /
+    bridge normalization (norm_target='gis'/'auto' + mix_channels) the *_norm
+    values are PER-PSM log2 ratios to the PSM's own bridge intensity, and
+    2**x = I / g_psm * K_ch: summing those yields a sum-of-ratios that
+    (a) upweights PSMs with a weak bridge signal and (b) makes every PSM
+    contribute ~equally, so the result becomes strongly confounded with the
+    PSM count. No mainstream tool does this: Proteome Discoverer sums RAW
+    PSM abundances and computes ratios/normalization AFTER the summation.
+    Use _sum_aggregate_sites() instead; this fallback is only used when the
+    raw intensity columns are unavailable.
+    """
+    X = group[channel_cols].to_numpy(dtype=float)
+    lin = np.where(np.isfinite(X) & (X > 0), 2.0 ** X, 0.0)
+    summed = lin.sum(axis=0)
+    with np.errstate(divide='ignore', invalid='ignore'):
+        out = np.where(summed > 0, np.log2(summed), np.nan)
+    return pd.Series(out, index=channel_cols)
+
+
+def _sum_agg_raw(group: pd.DataFrame, raw_cols: list) -> pd.Series:
+    """Stage 1 of method='peptide_sum': sum of RAW reporter intensities per channel.
+
+    Proteome Discoverer peptide-group abundance = sum of the constituent
+    PSM reporter-ion abundances, computed on raw (not log2, not
+    ratio-normalized) intensities. Zeros/missing are absent reporter
+    signals and contribute 0; all-zero channels stay 0 and are turned into
+    NaN by tmt_normalization (its replace(0, NaN) semantics).
+    """
+    X = group[raw_cols].apply(pd.to_numeric, errors='coerce')
+    X = X.where(np.isfinite(X) & (X > 0), 0.0)
+    return X.sum(axis=0)
+
+
+def _sum_aggregate_sites(df: pd.DataFrame, group_keys: list, channel_cols: list,
+                         type_experiment: str,
+                         norm_min_fraction_valid: float = 0.5,
+                         norm_target: str = 'auto') -> pd.DataFrame:
+    """Sum-of-intensities aggregation (method='peptide_sum'), Proteome Discoverer-style.
+
+    Two stages, mirroring the PD Reporter Ions Quantifier + normalization
+    order:
+      1. per group (batch x protein x peptide), sum the RAW linear reporter
+         intensities of all constituent PSMs (PD peptide-group abundance);
+      2. apply the SAME TMT normalization as at the PSM level to the summed
+         intensities (bridge/GIS ratio-of-sums + per-channel median
+         centering, or plain median centering), by re-running
+         functions.tmt_normalization on the aggregated table.
+
+    This keeps the summed values on exactly the same scale as the
+    PSM-level *_norm channels used by the other aggregation methods, while
+    avoiding the legacy sum-of-per-PSM-ratios artifact (see
+    _sum_agg_channels). No _var/_prec columns are produced, so the
+    downstream model runs OLS, exactly as for 'peptide_median'.
+
+    Falls back to the legacy behavior when the raw intensity columns are
+    not present in df.
+    """
+    raw_cols = [c[:-len('_norm')] for c in channel_cols]
+    if not all(c in df.columns for c in raw_cols):
+        logger.warning("method='peptide_sum': raw intensity columns not found in the "
+                       "input table; falling back to summing back-transformed "
+                       "*_norm values (legacy sum-of-ratios behavior).")
+        return (df.groupby(group_keys)
+                  .apply(lambda g: _sum_agg_channels(g, channel_cols))
+                  .reset_index())
+
+    df_raw = (df.groupby(group_keys)
+                .apply(lambda g: _sum_agg_raw(g, raw_cols))
+                .reset_index())
+
+    # tmt_normalization derives the per-batch GIS (bridge) channels from the
+    # 'mix_channels' annotation column; carry it over from the PSM table.
+    if 'mix_channels' in df.columns and 'batch' in df_raw.columns:
+        mix_map = (df[['batch', 'mix_channels']]
+                   .dropna(subset=['mix_channels'])
+                   .drop_duplicates('batch')
+                   .set_index('batch')['mix_channels'])
+        df_raw['mix_channels'] = df_raw['batch'].map(mix_map)
+
+    if any(str(c).startswith('intensity_') for c in raw_cols):
+        prefix = 'intensity_'
+    else:
+        prefix = 'tmt_'
+
+    df_norm = tmt_normalization(df_raw,
+                                intensity_prefix=prefix,
+                                min_fraction_valid=norm_min_fraction_valid,
+                                normalize_target=norm_target,
+                                type_experiment=type_experiment)
+    return df_norm[group_keys + channel_cols]
+
+
+def build_expression_noagg(df: pd.DataFrame, method: str = "site_robust",
                            type_experiment: str = 'phospho enrichment',
-                           channel_cols: list = None) -> pd.DataFrame:
+                           channel_cols: list = None,
+                           norm_min_fraction_valid: float = 0.5,
+                           norm_target: str = 'auto') -> pd.DataFrame:
     """
     Build site x sample matrix without Bayesian aggregation.
+
+    For method='peptide_sum' the diagnostic matrix must contain the same quantity
+    as the main expression matrix — PD-style raw-intensity sums with
+    post-summation normalization — not a median.
     """
+    method = normalize_calculation_method(method)
     if not channel_cols:
         return pd.DataFrame()
 
-    pos_str = _pos_to_str(df["position_in_protein"]) if "position_in_protein" in df.columns else None
+    pos_str = (_pos_to_str(df["position_in_protein"])
+               if "position_in_protein" in df.columns else None)
 
-    if method == "aggregate":
+    if method == "site_robust":
         if type_experiment == 'phospho enrichment':
             site = df["protein"].astype(str) + "_" + pos_str
         else:
             site = df["Modification"].astype(str) + "_" + df["protein"].astype(str) + "_" + pos_str
         df2 = df.assign(site=site)
-    elif method in ("median", "median_plain"):
+    elif method in ("peptide_robust", "peptide_median", "peptide_sum"):
         site = df["protein"].astype(str) + "_" + df["peptide"].astype(str)
         df2 = df.assign(site=site)
     else:
         raise ValueError("invalid method")
 
     group_cols = ["site", "batch"]
-    df_med = df2.groupby(group_cols)[channel_cols].median().reset_index()
+    if method == "peptide_sum":
+        df_med = _sum_aggregate_sites(
+            df2, group_cols, channel_cols, type_experiment,
+            norm_min_fraction_valid=norm_min_fraction_valid,
+            norm_target=norm_target)
+    else:
+        df_med = df2.groupby(group_cols)[channel_cols].median().reset_index()
 
     long_df = df_med.melt(id_vars=group_cols, var_name="channel", value_name="value")
     long_df["sample"] = long_df["channel"].str.split("_").str[1] + "_" + long_df["batch"].astype(str)
@@ -789,6 +1010,82 @@ def lm_sitewise(y: np.ndarray,
     }
 
 
+def filter_sites_by_sample_coverage(
+        expr: pd.DataFrame,
+        design: pd.DataFrame,
+        min_samples_per_group: Optional[int],
+        sample_weights: Optional[pd.DataFrame] = None,
+        coef_name: str = "Condition",
+        family: str = "expression",
+        log_level: int = logging.INFO) -> Tuple[pd.DataFrame, Optional[pd.DataFrame], pd.DataFrame]:
+    """Keep sites with enough ACTUAL observations in every contrast group.
+
+    Counting is performed on the aggregated site x sample matrix, separately
+    for each contrast and expression family.  For WLS, an observation counts
+    only when its value and weight are finite and the weight is positive,
+    matching the mask used by :func:`lm_sitewise`.  Ineligible sites are
+    removed BEFORE the model call, so they cannot enter EB estimation or BH.
+
+    Returns ``(filtered_expr, filtered_weights, coverage)``.  The coverage
+    table contains one row per input site and the observed group sizes used
+    for the decision; it is diagnostic and never alters values or weights.
+    Top-level contrast summaries use INFO; repeated internal calls can use
+    DEBUG without changing the filtering itself.
+    """
+    if expr is None:
+        empty = pd.DataFrame()
+        return empty, None, empty
+    if min_samples_per_group is None:
+        coverage = pd.DataFrame(index=expr.index)
+        return expr, sample_weights, coverage
+    if int(min_samples_per_group) < 1:
+        raise ValueError("min_samples_per_group must be >= 1 or None")
+    if coef_name not in design.columns:
+        raise KeyError(f"coef_name='{coef_name}' not found in design.columns")
+
+    min_samples_per_group = int(min_samples_per_group)
+    common = [s for s in design.index if s in expr.columns]
+    if not common:
+        raise ValueError("No overlapping samples between expr and design")
+
+    cond = pd.to_numeric(design.loc[common, coef_name], errors="coerce")
+    groups = sorted(cond.dropna().unique().tolist())
+    if len(groups) != 2:
+        raise ValueError("Per-site sample coverage filtering requires exactly "
+                         f"two contrast groups; got {groups}")
+
+    values = expr.reindex(columns=common).apply(pd.to_numeric, errors="coerce")
+    observed = np.isfinite(values.to_numpy(dtype=float))
+    weights_al = None
+    if sample_weights is not None and not sample_weights.empty:
+        weights_al = sample_weights.reindex(index=values.index, columns=common)
+        w = weights_al.apply(pd.to_numeric, errors="coerce").to_numpy(dtype=float)
+        observed &= np.isfinite(w) & (w > 0)
+
+    cond_np = cond.to_numpy(dtype=float)
+    coverage = pd.DataFrame(index=values.index)
+    eligible = np.ones(len(values), dtype=bool)
+    for group_value in groups:
+        group_mask = np.isfinite(cond_np) & (cond_np == group_value)
+        counts = observed[:, group_mask].sum(axis=1)
+        label = str(int(group_value)) if float(group_value).is_integer() else str(group_value)
+        coverage[f"n_group_{label}"] = counts.astype(int)
+        eligible &= counts >= min_samples_per_group
+    coverage["eligible"] = eligible
+    coverage["min_samples_per_group"] = min_samples_per_group
+
+    filtered = values.loc[eligible].copy()
+    filtered_weights = (weights_al.loc[eligible].copy()
+                        if weights_al is not None else None)
+    n_excluded = int((~eligible).sum())
+    logger.log(
+        log_level,
+        f"Per-site coverage [{family}]: {int(eligible.sum())}/{len(eligible)} "
+        f"sites retained; {n_excluded} excluded before EB/BH because either "
+        f"group has fewer than {min_samples_per_group} usable observations.")
+    return filtered, filtered_weights, coverage
+
+
 def run_limma_py(expr: pd.DataFrame,
                  design: pd.DataFrame,
                  sample_weights: Optional[pd.DataFrame] = None,
@@ -797,7 +1094,8 @@ def run_limma_py(expr: pd.DataFrame,
                  skip_eb: bool = False,
                  min_sites_eb: int = 30,
                  eb_d0_floor: float = 2.0,
-                 eb_d0_ceil: float = 200.0) -> pd.DataFrame:
+                 eb_d0_ceil: float = 200.0,
+                 min_samples_per_group: Optional[int] = None) -> pd.DataFrame:
     """
     Limma-like site-wise linear model with global empirical Bayes variance moderation.
 
@@ -811,6 +1109,11 @@ def run_limma_py(expr: pd.DataFrame,
     EB moderation is skipped (ordinary t per site) when skip_eb=True or when
     fewer than min_sites_eb sites were successfully fitted: the moment
     estimator of (d0, s0^2) is unreliable on a handful of sites.
+
+    When min_samples_per_group is set, the per-site/per-contrast coverage
+    filter is applied again inside this function.  This matters for label
+    permutations: a site eligible under the observed labels is not
+    automatically eligible under every permuted labeling.
     """
     if coef_name not in design.columns:
         raise KeyError(f"coef_name='{coef_name}' not found in design.columns")
@@ -841,6 +1144,16 @@ def run_limma_py(expr: pd.DataFrame,
         w_al = sample_weights.reindex(index=expr_al.index, columns=common_samples)
     else:
         w_al = None
+
+    if min_samples_per_group is not None:
+        expr_al, w_al, _coverage = filter_sites_by_sample_coverage(
+            expr_al, design_al, min_samples_per_group,
+            sample_weights=w_al, coef_name=coef_name,
+            family="run_limma_py", log_level=logging.DEBUG)
+        if expr_al.empty:
+            logger.info("run_limma_py: no sites satisfy the per-site "
+                        "sample-coverage requirement; returning an empty result.")
+            return pd.DataFrame()
 
     # ---- first pass: collect beta, sigma2, df ----
     fit_results = []
@@ -995,17 +1308,90 @@ def _batch_perm_structure(design: pd.DataFrame, coef_name: str = "Condition"):
     return cond, per_batch, n_distinct
 
 
+def _mad_fc_threshold(logfc: pd.Series, multiplier: float = 3.0,
+                      fallback: float = 1.0) -> float:
+    """Adaptive fold-change gate: multiplier * MAD of the logFC distribution.
+
+    Reproduces the hit-calling rule of the primary analysis
+    (thr = 3 * median(|logFC - median(logFC)|)). Must be recomputed on EVERY
+    dataset it is applied to: under permuted labels the logFC distribution
+    (and thus the MAD) changes, so a threshold frozen on the observed data
+    would not match the primary decision rule. Non-finite or non-positive
+    estimates (degenerate distributions) fall back to `fallback`.
+    """
+    fc = pd.to_numeric(logfc, errors='coerce').dropna().to_numpy(dtype=float)
+    if fc.size < 10:
+        return float(fallback)
+    med = float(np.median(fc))
+    mad = float(np.median(np.abs(fc - med)))
+    thr = multiplier * mad
+    if not np.isfinite(thr) or thr <= 0:
+        return float(fallback)
+    return float(thr)
+
+
+def add_differential_calls(results: pd.DataFrame,
+                           alpha: float = 0.05,
+                           fc_gate: str = "mad",
+                           logfc_thresh: float = 1.0,
+                           mad_multiplier: float = 3.0) -> pd.DataFrame:
+    """Add differential-expression calls to one fitted contrast/BH family.
+
+    A site is differentially expressed when its BH-adjusted P value is below
+    ``alpha`` and its absolute log2FC reaches the selected gate. In ``mad``
+    mode the gate is estimated from this result table only, so contrasts and
+    protein-adjustment families never share an adaptive threshold. The actual
+    gate is exported as ``diff_logfc_threshold`` for reproducibility.
+    """
+    gate = str(fc_gate).strip().lower()
+    if gate not in {"mad", "fixed"}:
+        raise ValueError("diff_fc_gate must be 'mad' or 'fixed'")
+    alpha = float(alpha)
+    logfc_thresh = float(logfc_thresh)
+    mad_multiplier = float(mad_multiplier)
+    if not 0.0 <= alpha <= 1.0:
+        raise ValueError("diff_alpha must be between 0 and 1")
+    if not np.isfinite(logfc_thresh) or logfc_thresh < 0:
+        raise ValueError("diff_logfc_thresh must be a finite value >= 0")
+    if not np.isfinite(mad_multiplier) or mad_multiplier <= 0:
+        raise ValueError("diff_mad_multiplier must be a finite value > 0")
+
+    out = results.copy()
+    if out.empty:
+        out["diff_logfc_threshold"] = pd.Series(dtype=float)
+        out["is_diff"] = pd.Series(dtype=bool)
+        return out
+    missing = [c for c in ("logFC", "adj.P.Val") if c not in out.columns]
+    if missing:
+        raise KeyError(f"Cannot calculate is_diff; missing columns: {missing}")
+
+    if gate == "mad":
+        threshold = _mad_fc_threshold(
+            out["logFC"], multiplier=mad_multiplier, fallback=logfc_thresh)
+    else:
+        threshold = logfc_thresh
+    adjusted_p = pd.to_numeric(out["adj.P.Val"], errors="coerce")
+    logfc = pd.to_numeric(out["logFC"], errors="coerce")
+    out["diff_logfc_threshold"] = float(threshold)
+    out["is_diff"] = (adjusted_p.lt(alpha)
+                      & logfc.abs().ge(threshold)).fillna(False).astype(bool)
+    return out
+
+
 def permutation_limma(expr_pw: pd.DataFrame, design: pd.DataFrame,
                       weights_df: Optional[pd.DataFrame] = None,
                       n_perm: int = 1000, alpha: float = 0.05,
                       logfc_thresh: float = 1.0,
+                      fc_gate: str = "mad",
+                      mad_multiplier: float = 3.0,
                       exact_threshold: int = 5000,
                       seed: Optional[int] = None,
                       skip_eb: bool = False,
                       min_sites_eb: int = 30,
                       eb_d0_floor: float = 2.0,
                       eb_d0_ceil: float = 200.0,
-                      coef_name: str = "Condition") -> Optional[Dict[str, Any]]:
+                      coef_name: str = "Condition",
+                      min_samples_per_group: Optional[int] = None) -> Optional[Dict[str, Any]]:
     """
     Batch-stratified label-permutation validation of the testing procedure.
 
@@ -1013,6 +1399,16 @@ def permutation_limma(expr_pw: pd.DataFrame, design: pd.DataFrame,
     exchangeable only WITHIN a TMT batch, so Condition labels are permuted
     within batches. The null distribution is generated by the SAME testing
     procedure (WLS + EB moderation + BH) as the observed analysis.
+
+    The fold-change gate matches the primary analysis by `fc_gate`:
+      * "mad"   - adaptive threshold mad_multiplier * MAD(logFC), recomputed
+                  SEPARATELY on the observed table and on every permuted
+                  dataset (the primary analysis derives its gate from the
+                  data, so the null must derive it the same way);
+      * "fixed" - the constant `logfc_thresh` (legacy behaviour).
+    The p-value gate is adj.P.Val < alpha in both cases. The threshold used
+    for the observed table and the median of the per-permutation thresholds
+    are reported as 'obs_fc_thresh' / 'perm_fc_thresh_median'.
 
     Number of distinct labelings = prod over batches of C(n_b, n1_b).
     If it does not exceed `exact_threshold` — OR the requested `n_perm`
@@ -1027,24 +1423,31 @@ def permutation_limma(expr_pw: pd.DataFrame, design: pd.DataFrame,
 
     Returns a dict with:
       obs_hits          - observed number of hits (adj.P.Val < alpha &
-                          |logFC| >= logfc_thresh)
+                          |logFC| >= gate)
       perm_counts       - null distribution of the hit count (np.array)
       perm_pval         - P(N_null >= N_obs)
       empirical_fdr     - mean(N_null) / max(N_obs, 1), capped at 1
       plus summary statistics of the null distribution.
     """
     lm_kwargs = dict(skip_eb=skip_eb, min_sites_eb=min_sites_eb,
-                     eb_d0_floor=eb_d0_floor, eb_d0_ceil=eb_d0_ceil)
+                     eb_d0_floor=eb_d0_floor, eb_d0_ceil=eb_d0_ceil,
+                     min_samples_per_group=min_samples_per_group)
 
-    def n_hits(res) -> int:
+    def n_hits(res) -> Tuple[int, float]:
         if res is None or res.empty or 'adj.P.Val' not in res.columns:
-            return 0
-        return int(((res['adj.P.Val'] < alpha) &
-                    (res['logFC'].abs() >= logfc_thresh)).sum())
+            return 0, float('nan')
+        if fc_gate == "mad":
+            thr = _mad_fc_threshold(res['logFC'], multiplier=mad_multiplier,
+                                    fallback=logfc_thresh)
+        else:
+            thr = float(logfc_thresh)
+        hits = int(((res['adj.P.Val'] < alpha) &
+                    (res['logFC'].abs() >= thr)).sum())
+        return hits, float(thr)
 
     res_obs = run_limma_py(expr_pw, design, sample_weights=weights_df,
                            coef_name=coef_name, **lm_kwargs)
-    obs_hits = n_hits(res_obs)
+    obs_hits, obs_fc_thresh = n_hits(res_obs)
 
     # --- batch structure of the design ---
     cond, per_batch, n_distinct = _batch_perm_structure(design, coef_name)
@@ -1061,28 +1464,32 @@ def permutation_limma(expr_pw: pd.DataFrame, design: pd.DataFrame,
     exact = (n_distinct <= exact_threshold) or (n_distinct <= n_perm)
     rng = np.random.default_rng(seed)
 
-    def run_one(new_cond: np.ndarray) -> int:
+    def run_one(new_cond: np.ndarray) -> Tuple[int, float]:
         perm_design = design.copy()
         perm_design[coef_name] = new_cond
         res = run_limma_py(expr_pw, perm_design, sample_weights=weights_df,
                            coef_name=coef_name, **lm_kwargs)
         return n_hits(res)
 
-    counts = []
+    counts, gate_vals = [], []
     if exact:
         combo_lists = [list(itertools.combinations(idx, n1)) for idx, n1 in per_batch]
         for combo in itertools.product(*combo_lists):
             new_cond = np.zeros_like(cond)
             for chosen in combo:
                 new_cond[list(chosen)] = 1.0
-            counts.append(run_one(new_cond))
+            c, t = run_one(new_cond)
+            counts.append(c)
+            gate_vals.append(t)
         n_eval = n_distinct
     else:
         for _ in range(n_perm):
             new_cond = cond.copy()
             for idx, _n1 in per_batch:
                 new_cond[idx] = cond[rng.permutation(idx)]
-            counts.append(run_one(new_cond))
+            c, t = run_one(new_cond)
+            counts.append(c)
+            gate_vals.append(t)
         n_eval = n_perm
 
     counts = np.asarray(counts, dtype=int)
@@ -1096,9 +1503,12 @@ def permutation_limma(expr_pw: pd.DataFrame, design: pd.DataFrame,
         perm_pval = (1 + ge) / (1 + n_eval)
 
     perm_mean = float(np.mean(counts))
+    perm_fc_median = float(np.nanmedian(gate_vals)) if gate_vals else float('nan')
     logger.info(f"permutation_limma: obs_hits={obs_hits}, "
                 f"null mean={perm_mean:.1f} (n={n_eval}, exact={exact}, "
-                f"distinct={n_distinct}), perm_pval={perm_pval:.4f}")
+                f"distinct={n_distinct}), perm_pval={perm_pval:.4f}, "
+                f"fc_gate={fc_gate} (obs_thr={obs_fc_thresh:.3f}, "
+                f"perm_thr_median={perm_fc_median:.3f})")
 
     return {
         'obs_hits': obs_hits,
@@ -1112,7 +1522,12 @@ def permutation_limma(expr_pw: pd.DataFrame, design: pd.DataFrame,
         'perm_pval': float(perm_pval),
         'empirical_fdr': float(min(1.0, perm_mean / max(obs_hits, 1))),
         'alpha': alpha,
-        'logfc_thresh': logfc_thresh,
+        'fc_gate': fc_gate,
+        'mad_multiplier': mad_multiplier if fc_gate == "mad" else np.nan,
+        'logfc_thresh': (obs_fc_thresh if fc_gate == "mad"
+                         else float(logfc_thresh)),
+        'obs_fc_thresh': obs_fc_thresh,
+        'perm_fc_thresh_median': perm_fc_median,
         'perm_counts': counts,
     }
 
@@ -1125,7 +1540,8 @@ def permutation_pvalue_calibration(expr_pw: pd.DataFrame, design: pd.DataFrame,
                                    min_sites_eb: int = 30,
                                    eb_d0_floor: float = 2.0,
                                    eb_d0_ceil: float = 200.0,
-                                   coef_name: str = "Condition"
+                                   coef_name: str = "Condition",
+                                   min_samples_per_group: Optional[int] = None
                                    ) -> Optional[Tuple[pd.DataFrame, Dict[str, Any]]]:
     """Null p-value calibration of the testing procedure.
 
@@ -1150,7 +1566,8 @@ def permutation_pvalue_calibration(expr_pw: pd.DataFrame, design: pd.DataFrame,
         return None
 
     lm_kwargs = dict(skip_eb=skip_eb, min_sites_eb=min_sites_eb,
-                     eb_d0_floor=eb_d0_floor, eb_d0_ceil=eb_d0_ceil)
+                     eb_d0_floor=eb_d0_floor, eb_d0_ceil=eb_d0_ceil,
+                     min_samples_per_group=min_samples_per_group)
     rng = np.random.default_rng(None if seed is None else seed + 101)
 
     frames, ks_stats, ks_pvals = [], [], []
@@ -1202,7 +1619,8 @@ def spike_in_power(expr_pw: pd.DataFrame, design: pd.DataFrame,
                    min_sites_eb: int = 30,
                    eb_d0_floor: float = 2.0,
                    eb_d0_ceil: float = 200.0,
-                   coef_name: str = "Condition") -> Optional[pd.DataFrame]:
+                   coef_name: str = "Condition",
+                   min_samples_per_group: Optional[int] = None) -> Optional[pd.DataFrame]:
     """Spike-in sensitivity (power) experiment on top of the null.
 
     For every effect size x replicate: condition labels are permuted within
@@ -1212,6 +1630,13 @@ def spike_in_power(expr_pw: pd.DataFrame, design: pd.DataFrame,
     testing procedure is re-run. The recovery rate (TPR) among spiked sites
     and the false-positive count among non-spiked sites quantify the
     sensitivity and the FDR behavior at a known signal size.
+
+    ``statistics()`` supplies the ALREADY protein-adjusted matrix as ``expr_pw``.
+    Consequently, the artificial effect is added after protein subtraction and
+    TPR measures detection power on the adjusted scale.  This experiment does
+    NOT validate protein-reference accuracy, removal of protein-only shifts or
+    overcorrection; those require raw/protein/adjusted ground truth, as in
+    ``simulation/protein_adjustment_benchmark.py``.
 
     The fold-change gate is ADAPTIVE per effect size: the spiked truth has
     |log2FC| = effect_size, so a fixed threshold (e.g. 1.0) can never be
@@ -1239,7 +1664,8 @@ def spike_in_power(expr_pw: pd.DataFrame, design: pd.DataFrame,
         return None
 
     lm_kwargs = dict(skip_eb=skip_eb, min_sites_eb=min_sites_eb,
-                     eb_d0_floor=eb_d0_floor, eb_d0_ceil=eb_d0_ceil)
+                     eb_d0_floor=eb_d0_floor, eb_d0_ceil=eb_d0_ceil,
+                     min_samples_per_group=min_samples_per_group)
     rng = np.random.default_rng(None if seed is None else seed + 202)
 
     sites = expr_pw.index.to_numpy()
@@ -1373,52 +1799,54 @@ def _group_variance_ratio(expr_pw: pd.DataFrame,
     }
 
 
-def compute_batch_global_prior(batch_df: pd.DataFrame, channel_cols: list = None,
-                               min_group_obs: int = 3):
-    """
-    Robust global prior variance per channel for a batch.
+def compute_experiment_global_priors(
+        df: pd.DataFrame, channel_cols: list = None,
+        min_group_obs: int = 3, return_qc: bool = False):
+    """Estimate coherent WITHIN-group variance priors across all batches.
 
-    The prior answers one question: "what variance do we assign to a
-    site/group whose own variance could not be estimated?" The statistically
-    coherent answer is the typical WITHIN-group replicate scatter of the
-    batch — the variance between PSMs measuring the SAME molecule
-    (peptide x charge [x isotope_error]) in the same channel. Taking the
-    variance over ALL rows of the batch instead mixes in the
-    between-molecule differences (different peptides genuinely have
-    different abundances), which inflates the prior by orders of magnitude
-    and flattens every shrunk variance toward one huge common value.
+    A direct prior is the median robust variance of replicate PSMs belonging
+    to the same peptide x charge [x isotope_error] group.  A channel without
+    such a group never falls back to its TOTAL channel variance: that would
+    mix within-replicate noise with between-peptide abundance differences.
 
-    Per (peptide, charge[, isotope_error]) group and channel the variance is
-    estimated with the same intentional robust mixture used site-wise:
-    0.5 * std^2 + 0.5 * (1.4826 * MAD)^2; groups with fewer than
-    min_group_obs observations are skipped (same threshold as the site-level
-    estimator). The per-channel prior is the MEDIAN over the valid groups —
-    i.e. exactly the same statistic as the site-level local_prior, but
-    pooled over the whole batch instead of one site, so the (intentional)
-    0.5 * local + 0.5 * global mixture combines two estimators of the same
-    quantity at two pooling levels.
+    Fallback hierarchy, applied consistently over the whole experiment:
+      1. the same channel's direct within-group priors in other batches;
+      2. the median of all direct within-group priors in the experiment;
+      3. if no direct within-group prior exists anywhere, the common value
+         1.0 for every batch and channel, explicitly labelled
+         ``unavailable_common`` (low reliability; not a data-derived scale).
 
-    Channels without a single valid group fall back to the robust total
-    variance of the channel (the old between-molecule estimator — a last
-    resort); if even that fails, to the median over channels, then to 1.0.
+    Returns ``{batch: channel_variance_vector}``.  With ``return_qc=True``,
+    also returns one diagnostic row per batch x channel with its provenance
+    and number of directly informative groups.  The QC table does not alter
+    any prior or weight.
     """
     if not channel_cols:
-        return None
+        empty_qc = pd.DataFrame(columns=[
+            'batch', 'channel', 'prior_variance', 'provenance',
+            'n_within_groups', 'n_source_batches'])
+        return ({}, empty_qc) if return_qc else {}
+    if 'batch' not in df.columns:
+        raise KeyError("compute_experiment_global_priors requires a 'batch' column")
 
-    # --- within-(peptide, charge[, isotope_error]) variances, pooled ---
+    batches = pd.unique(df['batch'].dropna())
+    direct = {b: np.full(len(channel_cols), np.nan, dtype=float) for b in batches}
+    n_groups = {b: np.zeros(len(channel_cols), dtype=int) for b in batches}
     group_keys = [c for c in ('peptide', 'charge', 'isotope_error')
-                  if c in batch_df.columns]
-    var_prior = np.full(len(channel_cols), np.nan)
+                  if c in df.columns]
 
-    if group_keys:
+    for b in batches:
+        batch_df = df[df['batch'] == b]
+        if not group_keys or batch_df.empty:
+            continue
         gids = batch_df[group_keys].astype(str).agg('\x1f'.join, axis=1)
         for j, ch in enumerate(channel_cols):
             v = pd.to_numeric(batch_df[ch], errors='coerce')
-            v = v.where(v != 0)          # zeros are missing reporters
+            v = v.where(v != 0)  # zeros are missing reporters
             tmp = pd.DataFrame({'g': gids.values, 'v': v.values})
             grp = tmp.groupby('g', sort=False)['v']
-            cnt = grp.count()
-            good = cnt[cnt >= min_group_obs].index
+            good = grp.count()
+            good = good[good >= min_group_obs].index
             if len(good) == 0:
                 continue
             tmp = tmp[tmp['g'].isin(good)]
@@ -1429,40 +1857,144 @@ def compute_batch_global_prior(batch_df: pd.DataFrame, channel_cols: list = None
             mad = (tmp.assign(absdev=(tmp['v'] - tmp['g'].map(med_g)).abs())
                       .groupby('g', sort=False)['absdev'].median()
                       .to_numpy(dtype=float))
-            # same finite-sample MAD bias correction as the site-level
-            # estimator, so the prior and the per-group variances stay
-            # two estimators of the SAME quantity
             var_g = (0.5 * std2
                      + 0.5 * _mad_var_factor(n_g) * (1.4826 * mad) ** 2)
-            # degenerate constant groups (std = MAD = 0) would inject a zero
-            # prior -> infinite weights downstream; exclude them
             finite = np.isfinite(var_g) & (var_g > 0) & (n_g >= min_group_obs)
             if np.any(finite):
-                var_prior[j] = float(np.median(var_g[finite]))
+                direct[b][j] = float(np.median(var_g[finite]))
+                n_groups[b][j] = int(finite.sum())
 
-    # --- fallback for channels with no valid group: robust TOTAL variance
-    # (old behaviour — overestimates, but the only scale information left) ---
-    missing = ~np.isfinite(var_prior)
-    if np.any(missing):
-        idx_missing = np.where(missing)[0]
-        logger.debug("compute_batch_global_prior: no within-group variance "
-                     f"for channel(s) {idx_missing.tolist()}; falling back to "
-                     "the robust total channel variance.")
-        for j in idx_missing:
-            v = pd.to_numeric(batch_df[channel_cols[j]], errors='coerce')
-            v = v.where(v != 0).dropna().to_numpy(dtype=float)
-            if len(v) >= 2:
-                med = np.median(v)
-                mad = max(np.median(np.abs(v - med)), 1e-6)
-                std = np.std(v, ddof=1)
-                var_prior[j] = 0.5 * std ** 2 + 0.5 * (1.4826 * mad) ** 2
+    def valid(x):
+        return np.isfinite(x) and x > 0
 
-    # --- last-resort fallback: median over channels, then 1.0 ---
-    fallback = np.nanmedian(var_prior) if np.any(np.isfinite(var_prior)) else 1.0
-    var_prior = np.where(np.isfinite(var_prior) & (var_prior > 0),
-                         var_prior, fallback)
+    priors = {b: arr.copy() for b, arr in direct.items()}
+    provenance = {b: np.array(['within_batch' if valid(arr[j]) else ''
+                               for j in range(len(channel_cols))], dtype=object)
+                  for b, arr in direct.items()}
+    n_source_batches = {b: np.array([1 if valid(arr[j]) else 0
+                                     for j in range(len(channel_cols))], dtype=int)
+                        for b, arr in direct.items()}
 
-    return var_prior
+    # Borrow the SAME estimand for the same channel from other batches.
+    for b in batches:
+        for j in range(len(channel_cols)):
+            if valid(priors[b][j]):
+                continue
+            other = [arr[j] for other_b, arr in direct.items()
+                     if other_b != b and valid(arr[j])]
+            if other:
+                priors[b][j] = float(np.median(other))
+                provenance[b][j] = 'borrowed_channel_other_batches'
+                n_source_batches[b][j] = len(other)
+
+    direct_values = np.concatenate([arr[ np.isfinite(arr) & (arr > 0) ]
+                                    for arr in direct.values()])
+    if direct_values.size:
+        global_within = float(np.median(direct_values))
+        for b in batches:
+            for j in range(len(channel_cols)):
+                if not valid(priors[b][j]):
+                    priors[b][j] = global_within
+                    provenance[b][j] = 'borrowed_global_within'
+                    n_source_batches[b][j] = int(sum(
+                        valid(arr[j]) for arr in direct.values()))
+    else:
+        logger.warning(
+            "Variance-prior QC: no within-group variance is estimable in any "
+            "batch/channel. Using the common low-reliability fallback 1.0; "
+            "total channel variances are deliberately not substituted.")
+        for b in batches:
+            priors[b][:] = 1.0
+            provenance[b][:] = 'unavailable_common'
+            n_source_batches[b][:] = 0
+
+    # Final defensive invariant: all batches share the same finite-positive
+    # common fallback if unexpected numerical input defeated every estimator.
+    if any(not np.all(np.isfinite(arr) & (arr > 0)) for arr in priors.values()):
+        for b in batches:
+            bad = ~np.isfinite(priors[b]) | (priors[b] <= 0)
+            priors[b][bad] = 1.0
+            provenance[b][bad] = 'unavailable_common'
+            n_source_batches[b][bad] = 0
+
+    qc_rows = []
+    for b in batches:
+        for j, ch in enumerate(channel_cols):
+            qc_rows.append({
+                'batch': b, 'channel': ch,
+                'prior_variance': float(priors[b][j]),
+                'provenance': provenance[b][j],
+                'n_within_groups': int(n_groups[b][j]),
+                'n_source_batches': int(n_source_batches[b][j]),
+            })
+    qc = pd.DataFrame(qc_rows)
+    return (priors, qc) if return_qc else priors
+
+
+def summarize_weight_prior_qc(weights_df: Optional[pd.DataFrame],
+                              global_prior: Optional[dict] = None) -> pd.DataFrame:
+    """Summarize WLS weights by batch WITHOUT changing any calculation.
+
+    The returned/logged diagnostics expose orders-of-magnitude imbalances
+    that can make one plex dominate a contrast.  There is deliberately no
+    automatic clipping, down-weighting, or site exclusion here: such an
+    intervention would require a separate explicit analysis parameter.
+    """
+    columns = ['batch', 'n_weights', 'weight_min', 'weight_median',
+               'weight_max', 'prior_variance_min', 'prior_variance_median',
+               'prior_variance_max']
+    if weights_df is None or weights_df.empty:
+        logger.info("Weight QC: no precision-weight matrix; the model uses OLS.")
+        return pd.DataFrame(columns=columns)
+
+    global_prior = global_prior or {}
+    rows = []
+    batches = []
+    for sample in weights_df.columns:
+        try:
+            batches.append(int(str(sample).rsplit('_', 1)[1]))
+        except (IndexError, ValueError):
+            batches.append(-1)
+    for b in sorted(set(batches)):
+        cols = [c for c, cb in zip(weights_df.columns, batches) if cb == b]
+        w = (weights_df[cols].apply(pd.to_numeric, errors='coerce')
+             .to_numpy(dtype=float).ravel())
+        w = w[np.isfinite(w) & (w > 0)]
+        if not len(w):
+            continue
+        prior = global_prior.get(b)
+        if prior is None:
+            p = np.array([], dtype=float)
+        else:
+            p = np.asarray(prior, dtype=float).ravel()
+            p = p[np.isfinite(p) & (p > 0)]
+        rows.append({
+            'batch': b, 'n_weights': int(len(w)),
+            'weight_min': float(np.min(w)),
+            'weight_median': float(np.median(w)),
+            'weight_max': float(np.max(w)),
+            'prior_variance_min': float(np.min(p)) if len(p) else np.nan,
+            'prior_variance_median': float(np.median(p)) if len(p) else np.nan,
+            'prior_variance_max': float(np.max(p)) if len(p) else np.nan,
+        })
+    qc = pd.DataFrame(rows, columns=columns)
+    for row in rows:
+        logger.info(
+            f"Weight QC batch {row['batch']}: n={row['n_weights']}, "
+            f"min={row['weight_min']:.6g}, median={row['weight_median']:.6g}, "
+            f"max={row['weight_max']:.6g}; prior variance median="
+            f"{row['prior_variance_median']:.6g}")
+    if len(qc) >= 2:
+        med = qc['weight_median'].to_numpy(dtype=float)
+        ratio = float(np.max(med) / np.min(med)) if np.min(med) > 0 else np.inf
+        logger.info(f"Weight QC: max/min between-batch median-weight ratio={ratio:.3g}. "
+                    "Diagnostics only; weights are unchanged.")
+        if ratio > 10:
+            logger.warning(
+                f"Weight QC: between-batch median weights differ by {ratio:.1f}x. "
+                "A high-weight batch can dominate WLS. No automatic correction "
+                "was applied; inspect normalization, PSM replication and prior QC.")
+    return qc
 
 
 def compute_batch_tau2(batch_df: pd.DataFrame,
@@ -1679,10 +2211,196 @@ def compute_batch_tau2(batch_df: pd.DataFrame,
     return tau2, site_df
 
 
+def _protein_adjustment_site_qc(
+        raw: pd.DataFrame,
+        corrected: pd.DataFrame,
+        site_proteins: pd.Series,
+        protein_reference_df: pd.DataFrame,
+        protein_var: Optional[pd.DataFrame],
+        raw_weights: Optional[pd.DataFrame],
+        adjusted_weights: Optional[pd.DataFrame],
+        min_samples: int = 8) -> pd.DataFrame:
+    """Return per-site reference-quality and protein-coupling diagnostics.
+
+    The inferred protein is exactly ``raw - corrected`` on shared observations.
+    No site is excluded: coupling classes and reference-quality labels are QC
+    annotations, not statistical filters. Regression is deliberately limited
+    to sites with enough paired observations and non-degenerate variation.
+    """
+    raw = raw.loc[corrected.index, corrected.columns]
+    inferred = raw - corrected
+    reference_groups = {}
+    if protein_reference_df is not None and not protein_reference_df.empty:
+        reference_groups = {
+            str(protein): block.set_index('sample')
+            for protein, block in protein_reference_df.groupby('protein', sort=False)
+        }
+
+    records = []
+    for site in corrected.index:
+        protein = str(site_proteins.loc[site])
+        paired = pd.DataFrame({
+            'raw': raw.loc[site],
+            'corrected': corrected.loc[site],
+            'protein': inferred.loc[site],
+        }).dropna()
+        record = {
+            'site': site,
+            'protein': protein,
+            'n_paired_samples': int(len(paired)),
+            'n_lost_pairs': int((raw.loc[site].notna() &
+                                 corrected.loc[site].isna()).sum()),
+            'qc_eligible': False,
+            'qc_class': 'insufficient_pairs',
+        }
+
+        ref = reference_groups.get(protein)
+        if ref is not None:
+            abundance = ref['protein_abundance_log2'].reindex(raw.columns)
+            record['reference_coverage_fraction'] = float(abundance.notna().mean())
+            peptides = pd.to_numeric(ref['reference_n_peptides'], errors='coerce')
+            psms = pd.to_numeric(ref['reference_n_psms'], errors='coerce')
+            record.update({
+                'reference_n_peptides_median': float(peptides.median()),
+                'reference_n_peptides_min': float(peptides.min()),
+                'reference_n_peptides_max': float(peptides.max()),
+                'reference_n_psms_median': float(psms.median()),
+                'reference_single_peptide_fraction': float((peptides <= 1).mean()),
+            })
+            record['reference_quality'] = (
+                'single_peptide' if peptides.median() <= 1 else
+                'limited_peptides' if peptides.median() <= 2 else
+                'multi_peptide')
+        else:
+            record['reference_coverage_fraction'] = 0.0
+            record['reference_quality'] = 'unavailable'
+
+        if protein_var is not None and protein in protein_var.index:
+            prot_var = protein_var.loc[[protein]].reindex(columns=raw.columns)
+            with np.errstate(divide='ignore', invalid='ignore'):
+                prot_precision = 1.0 / prot_var
+            record['reference_precision_median'] = float(
+                prot_precision.stack().median())
+        if raw_weights is not None and not raw_weights.empty:
+            record['raw_weight_median'] = float(
+                raw_weights.reindex(index=[site], columns=raw.columns).stack().median())
+        if adjusted_weights is not None and not adjusted_weights.empty:
+            record['adjusted_weight_median'] = float(
+                adjusted_weights.reindex(index=[site], columns=raw.columns).stack().median())
+        if raw_weights is not None and adjusted_weights is not None:
+            with np.errstate(divide='ignore', invalid='ignore'):
+                ratio = (adjusted_weights.reindex(index=[site], columns=raw.columns) /
+                         raw_weights.reindex(index=[site], columns=raw.columns))
+            record['adjusted_raw_weight_ratio_median'] = float(ratio.stack().median())
+
+        if len(paired) < min_samples or min(paired.std(ddof=1).to_numpy()) <= 0:
+            records.append(record)
+            continue
+
+        raw_fit = stats.linregress(paired['protein'], paired['raw'])
+        corrected_fit = stats.linregress(paired['protein'], paired['corrected'])
+        raw_var = float(paired['raw'].var(ddof=1))
+        corrected_var = float(paired['corrected'].var(ddof=1))
+        record.update({
+            'qc_eligible': True,
+            'raw_pearson_r': float(raw_fit.rvalue),
+            'corrected_pearson_r': float(corrected_fit.rvalue),
+            'raw_slope': float(raw_fit.slope),
+            'corrected_slope': float(corrected_fit.slope),
+            'raw_slope_stderr': float(raw_fit.stderr),
+            'raw_r2': float(raw_fit.rvalue ** 2),
+            'corrected_r2': float(corrected_fit.rvalue ** 2),
+            'raw_variance': raw_var,
+            'corrected_variance': corrected_var,
+            'variance_ratio_corrected_raw': corrected_var / raw_var,
+            'raw_abs_r': abs(float(raw_fit.rvalue)),
+            'corrected_abs_r': abs(float(corrected_fit.rvalue)),
+            'abs_r_improved': bool(abs(corrected_fit.rvalue) < abs(raw_fit.rvalue)),
+            'variance_reduced': bool(corrected_var < raw_var),
+            'protein_associated_slope': bool(0.75 <= raw_fit.slope <= 1.25),
+            'weak_raw_coupling': bool(abs(raw_fit.slope) <= 0.25),
+        })
+        if 0.75 <= raw_fit.slope <= 1.25:
+            record['qc_class'] = 'protein_associated'
+        elif abs(raw_fit.slope) <= 0.25:
+            record['qc_class'] = 'weak_coupling'
+        elif raw_fit.slope < -0.25:
+            record['qc_class'] = 'negative_coupling'
+        else:
+            record['qc_class'] = 'intermediate_coupling'
+        records.append(record)
+    result = pd.DataFrame(records).set_index('site')
+    # Small designs may have no regression-eligible sites. Keep boolean QC
+    # columns available for logging and downstream merging.
+    for column in ('protein_associated_slope', 'weak_raw_coupling',
+                   'abs_r_improved', 'variance_reduced'):
+        if column not in result.columns:
+            result[column] = False
+    return result
+
+
+def _unadjusted_adjusted_comparison(
+        adjusted: pd.DataFrame,
+        unadjusted: pd.DataFrame,
+        site_qc: pd.DataFrame,
+        alpha: float = 0.05) -> pd.DataFrame:
+    """Pair raw and adjusted inference without merging their BH families."""
+    adj_cols = ['site', 'contrast', 'logFC', 'P.Value', 'adj.P.Val', 'n_obs']
+    unadj_cols = adj_cols.copy()
+    left = adjusted.reindex(columns=adj_cols).rename(columns={
+        'logFC': 'logFC_adjusted', 'P.Value': 'P.Value_adjusted',
+        'adj.P.Val': 'adj.P.Val_adjusted', 'n_obs': 'n_obs_adjusted'})
+    right = unadjusted.reindex(columns=unadj_cols).rename(columns={
+        'logFC': 'logFC_unadjusted', 'P.Value': 'P.Value_unadjusted',
+        'adj.P.Val': 'adj.P.Val_unadjusted', 'n_obs': 'n_obs_unadjusted'})
+    paired = left.merge(right, on=['site', 'contrast'], how='outer')
+    paired['protein_logFC'] = paired['logFC_unadjusted'] - paired['logFC_adjusted']
+    paired['delta_logFC_adjusted_minus_unadjusted'] = (
+        paired['logFC_adjusted'] - paired['logFC_unadjusted'])
+    paired['abs_delta_logFC'] = paired['delta_logFC_adjusted_minus_unadjusted'].abs()
+    paired['abs_logFC_unadjusted'] = paired['logFC_unadjusted'].abs()
+    paired['abs_logFC_adjusted'] = paired['logFC_adjusted'].abs()
+    paired['abs_logFC_ratio_adjusted_unadjusted'] = (
+        paired['abs_logFC_adjusted'] / paired['abs_logFC_unadjusted'].replace(0, np.nan))
+    paired['abs_logFC_reduced'] = (
+        paired['abs_logFC_adjusted'] < paired['abs_logFC_unadjusted'])
+    paired['direction_consistent'] = (
+        np.sign(paired['logFC_adjusted']) == np.sign(paired['logFC_unadjusted']))
+    paired['fc_gate_unadjusted'] = np.nan
+    paired['fc_gate_adjusted'] = np.nan
+    paired['significant_unadjusted'] = False
+    paired['significant_adjusted'] = False
+
+    for contrast, idx in paired.groupby('contrast').groups.items():
+        block = paired.loc[idx]
+        raw_thr = _mad_fc_threshold(block['logFC_unadjusted'], fallback=1.0)
+        adj_thr = _mad_fc_threshold(block['logFC_adjusted'], fallback=1.0)
+        paired.loc[idx, 'fc_gate_unadjusted'] = raw_thr
+        paired.loc[idx, 'fc_gate_adjusted'] = adj_thr
+        paired.loc[idx, 'significant_unadjusted'] = (
+            (block['adj.P.Val_unadjusted'] < alpha) &
+            (block['abs_logFC_unadjusted'] >= raw_thr)).to_numpy()
+        paired.loc[idx, 'significant_adjusted'] = (
+            (block['adj.P.Val_adjusted'] < alpha) &
+            (block['abs_logFC_adjusted'] >= adj_thr)).to_numpy()
+
+    conditions = [
+        paired['significant_unadjusted'] & paired['significant_adjusted'],
+        paired['significant_adjusted'],
+        paired['significant_unadjusted'],
+    ]
+    paired['significance_agreement'] = np.select(
+        conditions, ['both_significant', 'adjusted_only', 'unadjusted_only'],
+        default='neither_significant')
+    if site_qc is not None and not site_qc.empty:
+        paired = paired.merge(site_qc.reset_index(), on='site', how='left')
+    return paired
+
+
 def statistics(df: pd.DataFrame,
                min_group_for_stats: int = 1,
                min_batches: int = 1,
-               method: str = 'aggregate',
+               method: str = 'site_robust',
                type_experiment: str = 'whole proteome',
                skip_eb: bool = False,
                min_sites_eb: int = 30,
@@ -1692,13 +2410,15 @@ def statistics(df: pd.DataFrame,
                huber_c: float = 1.345,
                huber_iters: int = 3,
                var_floor_pct: float = 10.0,
-               tau2_mode: str = 'estimate',
+               tau2_mode: str = 'site',
                eb_d0_floor: float = 2.0,
                eb_d0_ceil: float = 200.0,
                run_permutation: bool = False,
                n_perm: int = 1000,
                perm_alpha: float = 0.05,
                perm_logfc_thresh: float = 1.0,
+               perm_fc_gate: str = "mad",
+               perm_mad_multiplier: float = 3.0,
                perm_exact_threshold: int = 5000,
                perm_seed: Optional[int] = None,
                perm_calib_perms: int = 20,
@@ -1706,28 +2426,54 @@ def statistics(df: pd.DataFrame,
                spike_effects: Tuple[float, ...] = (0.5, 0.75, 1.0, 1.5, 2.0),
                spike_fraction: float = 0.05,
                spike_reps: int = 3,
-               spike_fc_thresh_frac: float = 0.5):
+               spike_fc_thresh_frac: float = 0.5,
+               norm_min_fraction_valid: float = 0.5,
+               norm_target: str = 'auto',
+               return_protein_reference: bool = False,
+               primary_checkpoint=None,
+               return_unadjusted_comparison: bool = False,
+               comparison_checkpoint=None,
+               min_protein_reference_peptides: int = 1,
+               diff_alpha: float = 0.05,
+               diff_fc_gate: str = "mad",
+               diff_mad_multiplier: float = 3.0,
+               diff_logfc_thresh: float = 1.0):
     """
     Main statistics pipeline.
 
-    ALWAYS returns an 11-tuple:
+    By default, returns the backward-compatible 11-tuple:
         (final_df, expr_all, expr_corrected, df_site, weights_df, design,
          noagg, perm_df, perm_pvals_df, spikein_df, final_unadj_df)
 
+    With ``return_protein_reference=True``, a 12th element contains the
+    protein-abundance value and reference peptide/PSM evidence per sample.
+    No additional aggregation is performed for this audit table.
+
     final_df holds protein-adjusted sites; final_unadj_df holds sites whose
-    protein had no reference PSMs — they are tested WITHOUT protein
+    protein had no reference PSMs or whose median reference peptide count is
+    below ``min_protein_reference_peptides``. They are tested WITHOUT protein
     adjustment in separate limma runs (separate BH families) and must not
-    be merged with final_df for hit calling.
+    be merged with final_df for hit calling. The default threshold of one
+    preserves the original adjustment behavior.
 
     Contrasts are built dynamically from all TMT_group* columns
     (works for 2, 3 or more groups).
 
     Aggregation / EB hyperparameters are forwarded to
-    bayesian_site_aggregation() and run_limma_py().
+    bayesian_site_aggregation() and run_limma_py(). After each model fit,
+    ``add_differential_calls`` exports ``is_diff`` using ``diff_alpha`` and
+    either a fixed ``diff_logfc_thresh`` gate or a per-contrast, per-family
+    ``diff_mad_multiplier * MAD(logFC)`` gate. The applied gate is retained in
+    ``diff_logfc_threshold``. These observed-data hit-calling settings are
+    independent of the optional permutation-validation settings below.
 
     If run_permutation=True, each contrast is additionally validated by
     batch-stratified label permutation (permutation_limma); the per-contrast
-    summaries are returned in perm_df. When perm_calib_perms > 0 the raw
+    summaries are returned in perm_df. The FC gate of the validation matches
+    the primary analysis when perm_fc_gate="mad" (adaptive
+    perm_mad_multiplier * MAD(logFC), recomputed on every permuted dataset);
+    perm_logfc_thresh then serves only as a fallback for degenerate logFC
+    distributions and as the fixed gate when perm_fc_gate="fixed". When perm_calib_perms > 0 the raw
     per-site p-values of that many permuted datasets are collected for the
     null-calibration check (perm_pvals_df), and with run_spikein=True a
     spike-in sensitivity experiment is performed (spikein_df). The spike-in
@@ -1736,8 +2482,29 @@ def statistics(df: pd.DataFrame,
     and both the FC-gated (tpr) and the p-value-only (tpr_pval) recovery
     rates are reported, so filter-limited and power-limited detection are
     never confounded.
+
+    When permutation validation is enabled, ``primary_checkpoint`` may be a
+    callable accepting ``(final_df, final_unadj_df)``. It is called before each
+    contrast's validation with all primary contrasts accumulated so far. This
+    lets the caller persist completed differential statistics without waiting
+    for the expensive optional validation. The callback does not alter any
+    values or the returned tuple.
+
+    With ``return_unadjusted_comparison=True``, three additional elements are
+    returned: full unadjusted inference for sites WITH a protein reference,
+    the paired raw/adjusted QC table, and the original unadjusted weight
+    matrix. QC classes never exclude sites or split BH families.
     """
-    EMPTY_RES = (pd.DataFrame(),) * 11
+    method = normalize_calculation_method(method)
+    try:
+        min_protein_reference_peptides = int(min_protein_reference_peptides)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("min_protein_reference_peptides must be an integer >= 1") from exc
+    if min_protein_reference_peptides < 1:
+        raise ValueError("min_protein_reference_peptides must be an integer >= 1")
+    EMPTY_RES = (pd.DataFrame(),) * (
+        (12 if return_protein_reference else 11) +
+        (3 if return_unadjusted_comparison else 0))
 
     # min_group_for_stats gates the number of PSMs per site (PSM-level
     # evidence); min_samples_per_group gates the number of SAMPLES per
@@ -1810,10 +2577,27 @@ def statistics(df: pd.DataFrame,
         df = drop_duplicates_list_safe(df)
 
     def batch_prior(sub: pd.DataFrame) -> dict:
-        prior = {}
-        for b in sub['batch'].unique():
-            prior[int(b)] = compute_batch_global_prior(
-                sub[sub['batch'] == b], channel_cols=channel_cols)
+        # Estimate all batches together: a batch without >=3-PSM groups must
+        # borrow within-group variance from other batches, never substitute a
+        # channel-specific total variance that would distort its WLS scale.
+        prior, prior_qc = compute_experiment_global_priors(
+            sub, channel_cols=channel_cols, return_qc=True)
+        prior = {int(b): v for b, v in prior.items()}
+        if not prior_qc.empty:
+            provenance = (prior_qc.groupby('provenance').size()
+                          .sort_values(ascending=False).to_dict())
+            logger.info(f"Variance-prior QC provenance (batch x channel): {provenance}")
+            for b, rows in prior_qc.groupby('batch', sort=True):
+                vals = rows['prior_variance'].to_numpy(dtype=float)
+                logger.info(
+                    f"Variance-prior QC batch {int(b)}: min={vals.min():.6g}, "
+                    f"median={np.median(vals):.6g}, max={vals.max():.6g}")
+            unreliable = prior_qc[prior_qc['provenance'] == 'unavailable_common']
+            if not unreliable.empty:
+                logger.warning(
+                    f"Variance-prior QC: {len(unreliable)} batch/channel priors "
+                    "use the common low-reliability fallback; inspect PSM "
+                    "replication before interpreting WLS results.")
         return prior
 
     def batch_tau2(sub: pd.DataFrame, site_keys: list, psm_cols: list,
@@ -1843,22 +2627,23 @@ def statistics(df: pd.DataFrame,
     df_site = pd.DataFrame()
     expr = pd.DataFrame()
     weights_df = pd.DataFrame()
+    global_prior = {}
     psm_stats = pd.DataFrame(columns=["site", "n_psm", "n_batches"])
     protein_abundance = None
+    protein_reference_df = pd.DataFrame()
     protein_var = None
     design = pd.DataFrame()
     noagg = pd.DataFrame()
 
-    pos_str = _pos_to_str(df["position_in_protein"])
-
     # ==================================================================
-    if method == 'aggregate':
+    if method == 'site_robust':
         if type_experiment == 'phospho enrichment':
             psm_stats = (df.groupby(["protein", "position_in_protein"])
                          .agg(n_psm=("scannr", "count"), n_batches=("batch", pd.Series.nunique))
                          .reset_index())
             psm_stats["site"] = psm_stats["protein"].astype(str) + "_" + _pos_to_str(psm_stats["position_in_protein"])
             merge_cols = ['protein', 'position_in_protein']
+            psm_stats = _attach_mod_aa(psm_stats, df, merge_cols)
         else:
             psm_stats = (df.groupby(['Modification', "protein", "position_in_protein"])
                          .agg(n_psm=("scannr", "count"), n_batches=("batch", pd.Series.nunique))
@@ -1967,6 +2752,7 @@ def statistics(df: pd.DataFrame,
                                           var_name="channel", value_name="value")
                 long_un["sample"] = (long_un["channel"].str.split("_").str[1] + "_" +
                                      long_un["batch"].astype(int).astype(str))
+                protein_reference_df = _protein_reference_export(unmod_df, long_un)
                 protein_abundance_long = long_un[~long_un['channel'].str.endswith(('_var', '_prec'))]
                 protein_abundance = protein_abundance_long.pivot(index='protein',
                                                                  columns='sample',
@@ -1981,7 +2767,7 @@ def statistics(df: pd.DataFrame,
                 logger.warning("No reference PSMs: protein-abundance correction disabled.")
 
     # ==================================================================
-    elif method in ('median', 'median_plain'):
+    elif method in ('peptide_robust', 'peptide_median', 'peptide_sum'):
         if type_experiment == 'phospho enrichment':
             df = df.drop_duplicates(subset=["peptide", 'isotope_error', 'charge',
                                             'file_name', 'scannr']).reset_index(drop=True)
@@ -1989,6 +2775,7 @@ def statistics(df: pd.DataFrame,
                          .agg(n_psm=("scannr", "count"), n_batches=("batch", pd.Series.nunique))
                          .reset_index())
             psm_stats['site'] = psm_stats["protein"].astype(str) + "_" + psm_stats["peptide"].astype(str)
+            psm_stats = _attach_mod_aa(psm_stats, df, ["peptide", 'protein'])
             # 'site' must be merged back into df: the final-result assembly
             # below annotates the site table from df by this key.
             df = df.merge(psm_stats[["n_psm", "n_batches", "peptide", "protein", "site"]],
@@ -2018,12 +2805,22 @@ def statistics(df: pd.DataFrame,
             return EMPTY_RES
 
         if type_experiment == 'phospho enrichment':
-            if method == 'median_plain':
+            if method == 'peptide_median':
                 # unweighted reference: plain per-(batch, protein, peptide)
                 # median of PSM intensities; no _var/_prec columns, so the
                 # weights matrix stays empty and the model runs OLS
                 df_site = (df.groupby(["batch", "protein", "peptide"])[channel_cols]
                              .median().reset_index())
+            elif method == 'peptide_sum':
+                # unweighted sum of RAW PSM intensities per channel with the
+                # TMT normalization applied AFTER summation (Proteome
+                # Discoverer-style peptide-group abundance); like
+                # median_plain, no _var/_prec columns -> OLS downstream
+                df_site = _sum_aggregate_sites(
+                    df, ["batch", "protein", "peptide"], channel_cols,
+                    type_experiment,
+                    norm_min_fraction_valid=norm_min_fraction_valid,
+                    norm_target=norm_target)
             else:
                 global_prior = batch_prior(df)
                 tau2_prior = batch_tau2(df, ['protein', 'peptide'],
@@ -2056,9 +2853,15 @@ def statistics(df: pd.DataFrame,
                 logger.warning("No modified PSMs after filtering.")
                 return EMPTY_RES
 
-            if method == 'median_plain':
+            if method == 'peptide_median':
                 df_site = (mod_df.groupby(["batch", "peptide", 'protein'])[channel_cols]
                              .median().reset_index())
+            elif method == 'peptide_sum':
+                df_site = _sum_aggregate_sites(
+                    mod_df, ["batch", "peptide", 'protein'], channel_cols,
+                    type_experiment,
+                    norm_min_fraction_valid=norm_min_fraction_valid,
+                    norm_target=norm_target)
             else:
                 global_prior = batch_prior(mod_df)
                 tau2_prior = batch_tau2(mod_df, ['protein', 'peptide'],
@@ -2088,9 +2891,15 @@ def statistics(df: pd.DataFrame,
             # ---- reference PSMs -> protein abundance ----
             unmod_df = df[df['Modification'] == 'reference'].copy()
             if not unmod_df.empty:
-                if method == 'median_plain':
+                if method == 'peptide_median':
                     df_site_un = (unmod_df.groupby(["batch", 'protein'])[channel_cols]
                                   .median().reset_index())
+                elif method == 'peptide_sum':
+                    df_site_un = _sum_aggregate_sites(
+                        unmod_df, ["batch", 'protein'], channel_cols,
+                        type_experiment,
+                        norm_min_fraction_valid=norm_min_fraction_valid,
+                            norm_target=norm_target)
                 else:
                     global_prior_un = batch_prior(unmod_df)
                     # method='protein' groups reference PSMs by
@@ -2110,6 +2919,7 @@ def statistics(df: pd.DataFrame,
                                           var_name="channel", value_name="value")
                 long_un["sample"] = (long_un["channel"].str.split("_").str[1] + "_" +
                                      long_un["batch"].astype(int).astype(str))
+                protein_reference_df = _protein_reference_export(unmod_df, long_un)
                 protein_abundance_long = long_un[~long_un['channel'].str.endswith(('_var', '_prec'))]
                 protein_abundance = protein_abundance_long.pivot(index='protein',
                                                                  columns='sample',
@@ -2136,6 +2946,11 @@ def statistics(df: pd.DataFrame,
                       left_index=True, right_index=True, how="left")
     expr_all = expr.copy()
     expr_data = expr.drop(columns=["n_psm", "n_batches"])
+    # Preserve raw weights before protein-reference variance propagation.
+    # These are required for the independent unadjusted analysis.
+    weights_unadjusted_df = weights_df.copy()
+    expr_reference_unadjusted = pd.DataFrame()
+    site_adjustment_qc = pd.DataFrame()
 
     # Sites WITHOUT a protein reference are NOT dropped: they are tested
     # separately, without protein adjustment (MSstatsPTM-style fallback).
@@ -2146,15 +2961,66 @@ def statistics(df: pd.DataFrame,
     expr_unadjusted = pd.DataFrame()
     correction_applied = type_experiment == 'whole proteome' and protein_abundance is not None
     if correction_applied:
-        # site = "Modification_protein_position" (aggregate) or "protein_peptide" (median)
-        prot_idx = 1 if method == 'aggregate' else 0
-        has_ref = expr_data.index.to_series().map(
-            lambda s: s.split('_')[prot_idx] in protein_abundance.index).to_numpy()
+        # Use the protein accession already stored in psm_stats instead of
+        # reconstructing it by splitting the display key.  The old left-side
+        # split broke labels containing '_' (HN2_mustard) and falsely
+        # classified their sites as having no protein reference.  Metadata
+        # lookup is unambiguous even if BOTH label and accession contain '_'.
+        site_protein_map = (psm_stats[['site', 'protein']]
+                            .drop_duplicates('site').set_index('site')['protein'])
+        site_proteins = site_protein_map.reindex(expr_data.index)
+        if site_proteins.isna().any():
+            # Defensive fallback for legacy/custom psm_stats tables.  Normal
+            # pipeline output always takes the metadata path above.
+            fallback = expr_data.index.to_series().map(
+                lambda s: (s.rsplit('_', 2)[-2]
+                           if method == 'site_robust' and
+                           type_experiment != 'phospho enrichment'
+                           else s.rsplit('_', 1)[0]))
+            site_proteins = site_proteins.fillna(fallback)
+        available_refs = set(protein_abundance.index.astype(str))
+        has_any_ref = site_proteins.astype('string').isin(available_refs).fillna(False).to_numpy()
+
+        # A reference must also have enough distinct peptide evidence. The
+        # threshold uses the same per-protein median as reference_quality in
+        # the paired QC table. Sites below it retain their raw values/weights
+        # and join the separate no-reference estimand instead of being dropped.
+        eligible_refs = available_refs
+        if min_protein_reference_peptides > 1:
+            if protein_reference_df.empty:
+                eligible_refs = set()
+            else:
+                ref_counts = pd.to_numeric(
+                    protein_reference_df['reference_n_peptides'], errors='coerce')
+                peptide_medians = ref_counts.groupby(
+                    protein_reference_df['protein'].astype(str)).median()
+                eligible_refs = set(peptide_medians.loc[
+                    peptide_medians >= min_protein_reference_peptides].index)
+
+        has_ref = site_proteins.astype('string').isin(eligible_refs).fillna(False).to_numpy()
+        insufficient_ref = has_any_ref & ~has_ref
         expr_unadjusted = expr_data[~has_ref].copy()
-        if len(expr_unadjusted):
-            logger.info(f"{len(expr_unadjusted)} sites have no protein reference and will be "
-                        f"tested WITHOUT protein adjustment (separate result table).")
+
+        missing_ref = ~has_any_ref
+        if missing_ref.any():
+            missing_proteins = sorted(site_proteins[missing_ref].dropna().unique())
+            logger.info(f"{int(missing_ref.sum())} sites have no protein reference and will be "
+                        f"tested WITHOUT protein adjustment (separate result table). "
+                        f"Proteins without references: {len(missing_proteins)}.")
+        if insufficient_ref.any():
+            insufficient_proteins = site_proteins[insufficient_ref].dropna().unique()
+            logger.info(
+                f"{int(insufficient_ref.sum())} sites have median reference peptide support "
+                f"below min_protein_reference_peptides="
+                f"{min_protein_reference_peptides} and will be tested WITHOUT protein "
+                f"adjustment (separate result table). Proteins below the threshold: "
+                f"{len(insufficient_proteins)}.")
+
         expr_data = expr_data[has_ref]
+        site_proteins = site_proteins[has_ref]
+        # Same raw sites as in the adjusted analysis, retained for a separate
+        # unadjusted model and paired raw/adjusted QC.
+        expr_reference_unadjusted = expr_data.copy()
 
         expr_corrected = expr_data.copy()
         # protein_abundance may lack a sample column (e.g. a plex where no
@@ -2164,7 +3030,7 @@ def statistics(df: pd.DataFrame,
         # existing var_prot reindex below already does.
         prot_abund = protein_abundance.reindex(columns=expr_data.columns)
         for site in expr_corrected.index:
-            prot = site.split('_')[prot_idx]
+            prot = site_proteins.loc[site]
             expr_corrected.loc[site] = expr_data.loc[site] - prot_abund.loc[prot]
 
         # The corrected value is a DIFFERENCE (site - protein), so its variance
@@ -2172,8 +3038,7 @@ def statistics(df: pd.DataFrame,
         # WLS weights: prec_corr = 1 / (var_site + var_protein). Without this
         # step the standard errors after protein correction are too optimistic.
         if protein_var is not None and not weights_df.empty:
-            site_prots = expr_corrected.index.to_series().map(
-                lambda s: s.split('_')[prot_idx])
+            site_prots = expr_corrected.index.to_series().map(site_proteins)
             var_prot = protein_var.reindex(index=site_prots.to_numpy(),
                                            columns=expr_corrected.columns)
             var_prot.index = expr_corrected.index
@@ -2188,6 +3053,24 @@ def statistics(df: pd.DataFrame,
         # phospho enrichment: no protein correction by design
         expr_corrected = expr_data.copy()
 
+    if (return_unadjusted_comparison and correction_applied and
+            not expr_reference_unadjusted.empty):
+        site_adjustment_qc = _protein_adjustment_site_qc(
+            expr_reference_unadjusted, expr_corrected, site_proteins,
+            protein_reference_df, protein_var,
+            weights_unadjusted_df, weights_df)
+        n_associated = int(site_adjustment_qc['protein_associated_slope'].sum())
+        n_weak = int(site_adjustment_qc['weak_raw_coupling'].sum())
+        logger.info(
+            f"Protein-adjustment QC: {len(site_adjustment_qc)} sites with a "
+            f"reference; {n_associated} protein-associated, {n_weak} "
+            "weak-coupling. Classes are diagnostic and do not exclude sites "
+            "or split BH families.")
+
+    # Diagnostics only: this call logs/summarizes the final WLS matrices but
+    # never clips weights, changes priors, or excludes sites.
+    summarize_weight_prior_qc(weights_df, global_prior)
+
     # build sample annotation
     sample_df = expr_corrected.columns.to_series().str.rsplit("_", n=1, expand=True).dropna()
     sample_df.columns = ["s", "batch"]
@@ -2198,7 +3081,9 @@ def statistics(df: pd.DataFrame,
     try:
         noagg = build_expression_noagg(df, method=method,
                                        type_experiment=type_experiment,
-                                       channel_cols=channel_cols)
+                                       channel_cols=channel_cols,
+                                       norm_min_fraction_valid=norm_min_fraction_valid,
+                                                          norm_target=norm_target)
         if not noagg.empty:
             noagg = noagg.reindex(index=expr_data.index.union(expr_unadjusted.index))
     except Exception as e:
@@ -2210,9 +3095,58 @@ def statistics(df: pd.DataFrame,
     # ==================================================================
     final_df_list = []
     final_unadj_list = []
+    final_unadjusted_with_ref_list = []
     perm_records = []
     perm_pval_frames = []
     spike_frames = []
+
+    def assemble_result_table(frame_list):
+        """Attach evidence and position annotations to one result family."""
+        result = (pd.concat(frame_list, ignore_index=True)
+                  if frame_list else pd.DataFrame())
+        if result.empty:
+            return result
+
+        # Amino-acid label of the modification as a separate result column
+        # (type-level analysis: it is not part of the site key).
+        psm_out_cols = ["site", "n_psm", "n_batches"] + (
+            ["mod_AA"] if "mod_AA" in psm_stats.columns else [])
+        result = result.merge(psm_stats[psm_out_cols], on="site", how="left")
+        if (method in ('peptide_robust', 'peptide_median', 'peptide_sum')
+                and type_experiment == 'phospho enrichment'):
+            # One annotation row per peptide-level site. Charge and
+            # isotope_error are PSM-level technical variants used only
+            # during aggregation; exporting one representative variant
+            # alongside peptide-level statistics is misleading.
+            annot_cols = [c for c in ["site", "peptide", "peptide_clean"]
+                          if c in df.columns]
+            annot = df[annot_cols].drop_duplicates("site")
+            result = result.merge(annot, on='site', how="left")
+
+        # Median-family statistics are peptide-level, so position_in_protein
+        # is not part of their expression-matrix key. Add every covered
+        # position rather than choosing an arbitrary representative.
+        if method in ('peptide_robust', 'peptide_median', 'peptide_sum'):
+            position_annot = _median_site_position_annotation(df)
+            if not position_annot.empty:
+                result = result.merge(position_annot, on='site', how='left')
+        return result
+
+    def assemble_primary_results():
+        """Build the primary result tables without running any validation."""
+        return (assemble_result_table(final_df_list),
+                assemble_result_table(final_unadj_list))
+
+    def assemble_comparison_results():
+        """Build independent unadjusted inference and paired QC."""
+        unadjusted_with_ref = assemble_result_table(final_unadjusted_with_ref_list)
+        if unadjusted_with_ref.empty:
+            return unadjusted_with_ref, pd.DataFrame()
+        adjusted, _ = assemble_primary_results()
+        comparison = _unadjusted_adjusted_comparison(
+            adjusted, unadjusted_with_ref, site_adjustment_qc,
+            alpha=perm_alpha)
+        return unadjusted_with_ref, comparison
 
     for gA, gB in pairwise:
         def map_condition(row, gA=gA, gB=gB):
@@ -2266,9 +3200,9 @@ def statistics(df: pd.DataFrame,
             per_batch_groups = design["Condition"].groupby(batch_id).nunique()
             one_sided = per_batch_groups[per_batch_groups < 2].index.tolist()
             if len(one_sided) == len(per_batch_groups):
-                logger.error(f"    NO batch contains both groups of this contrast - "
-                             f"Condition is fully confounded with batch. The contrast "
-                             f"is not estimable; regroup the plexes.")
+                logger.error("    NO batch contains both groups of this contrast - "
+                             "Condition is fully confounded with batch. The contrast "
+                             "is not estimable; regroup the plexes.")
             elif one_sided:
                 logger.warning(f"    batches {one_sided} contain only one group of this "
                                f"contrast - partial Condition/batch confounding "
@@ -2300,8 +3234,30 @@ def statistics(df: pd.DataFrame,
         except Exception:
             pass
 
-        expr_pw = expr_corrected.reindex(columns=design.index)
-        weights_gr = weights_df.reindex(columns=design.index) if not weights_df.empty else None
+        # Filter the ACTUAL aggregated site x sample matrices independently
+        # for this contrast and for each estimand.  Ineligible sites are
+        # removed before EB, BH, Welch diagnostics and all permutations.
+        expr_pw_input = expr_corrected.reindex(columns=design.index)
+        weights_gr_input = (weights_df.reindex(
+            index=expr_pw_input.index, columns=design.index)
+            if not weights_df.empty else None)
+        expr_pw, weights_gr, coverage_pw = filter_sites_by_sample_coverage(
+            expr_pw_input, design, min_samples_per_group,
+            sample_weights=weights_gr_input,
+            family=f"protein-adjusted {gB} vs {gA}")
+
+        if not expr_unadjusted.empty:
+            expr_pw_un_input = expr_unadjusted.reindex(columns=design.index)
+            weights_un_input = (weights_df.reindex(
+                index=expr_pw_un_input.index, columns=design.index)
+                if not weights_df.empty else None)
+            expr_pw_un, weights_un, coverage_un = filter_sites_by_sample_coverage(
+                expr_pw_un_input, design, min_samples_per_group,
+                sample_weights=weights_un_input,
+                family=f"no-protein-reference {gB} vs {gA}")
+        else:
+            expr_pw_un = pd.DataFrame()
+            weights_un = None
 
         # Diagnostic Welch t-test (equal_var=False), stored in 'pval_ttest'.
         # It is NOT part of the hit-calling model: unweighted, no batch
@@ -2344,9 +3300,14 @@ def statistics(df: pd.DataFrame,
                         f"not-protein-adjusted table.")
             res = pd.DataFrame()
         else:
+            # The observed adjusted matrix was already filtered above. Repeating
+            # the same filter cannot change it and only duplicates work/logging.
+            # Permutation routines retain the threshold because their group
+            # labels change and therefore require coverage reassessment.
             res = run_limma_py(expr_pw, design, sample_weights=weights_gr,
                                skip_eb=skip_eb, min_sites_eb=min_sites_eb,
-                               eb_d0_floor=eb_d0_floor, eb_d0_ceil=eb_d0_ceil)
+                               eb_d0_floor=eb_d0_floor, eb_d0_ceil=eb_d0_ceil,
+                               min_samples_per_group=None)
         res["contrast"] = f"{gB}_vs_{gA}"
 
         # Group-variance check on a site subsample: the model pools ONE
@@ -2361,18 +3322,21 @@ def statistics(df: pd.DataFrame,
                         f"sites; {100.0 * gv['frac_sites_gt_2fold']:.0f}% of sites "
                         f"differ >2-fold")
             if abs(gv['median_log2_var_ratio']) > 1:
-                logger.warning(f"    systematic >2-fold variance difference between "
-                               f"groups: the model uses ONE pooled residual variance "
-                               f"per site (no Welch-type correction in the hit-calling "
-                               f"path), so single-site p-values of this contrast may be "
-                               f"miscalibrated - rely on the permutation empirical_fdr "
-                               f"for the contrast-level call and cross-check individual "
-                               f"sites against the diagnostic column 'pval_ttest'.")
+                logger.warning("    systematic >2-fold variance difference between "
+                               "groups: the model uses ONE pooled residual variance "
+                               "per site (no Welch-type correction in the hit-calling "
+                               "path), so single-site p-values of this contrast may be "
+                               "miscalibrated - rely on the permutation empirical_fdr "
+                               "for the contrast-level call and cross-check individual "
+                               "sites against the diagnostic column 'pval_ttest'.")
         # False also when the correction was globally unavailable (no
         # reference PSMs at all) — the flag must describe the values, not
         # the intended design
         res["protein_adjusted"] = bool(correction_applied)
         res = _add_welch(res, expr_pw)
+        res = add_differential_calls(
+            res, alpha=diff_alpha, fc_gate=diff_fc_gate,
+            logfc_thresh=diff_logfc_thresh, mad_multiplier=diff_mad_multiplier)
 
         if not res.empty:
             final_df_list.append(res.reset_index())
@@ -2381,28 +3345,70 @@ def statistics(df: pd.DataFrame,
         # uncorrected values and a SEPARATE BH family (run_limma_py applies BH
         # within the table it receives). The two result tables never mix:
         # MAD-FC/p-value hit calling is meaningful only within one estimand.
-        if not expr_unadjusted.empty:
-            expr_pw_un = expr_unadjusted.reindex(columns=design.index)
-            weights_un = (weights_df.reindex(index=expr_unadjusted.index,
-                                             columns=design.index)
-                          if not weights_df.empty else None)
+        if not expr_pw_un.empty:
+            # This observed no-reference matrix was also filtered above.
             res_un = run_limma_py(expr_pw_un, design, sample_weights=weights_un,
                                   skip_eb=skip_eb, min_sites_eb=min_sites_eb,
-                                  eb_d0_floor=eb_d0_floor, eb_d0_ceil=eb_d0_ceil)
+                                  eb_d0_floor=eb_d0_floor, eb_d0_ceil=eb_d0_ceil,
+                                  min_samples_per_group=None)
             res_un["contrast"] = f"{gB}_vs_{gA}"
             res_un["protein_adjusted"] = False
             res_un = _add_welch(res_un, expr_pw_un)
+            res_un = add_differential_calls(
+                res_un, alpha=diff_alpha, fc_gate=diff_fc_gate,
+                logfc_thresh=diff_logfc_thresh, mad_multiplier=diff_mad_multiplier)
             if not res_un.empty:
                 final_unadj_list.append(res_un.reset_index())
+
+        # Full independent unadjusted inference for the SAME sites that have a
+        # protein reference. It uses raw values and raw weights and forms its
+        # own EB/BH family. It is never merged with the no-reference family.
+        if (return_unadjusted_comparison and correction_applied and
+                not expr_reference_unadjusted.empty):
+            expr_un_ref_input = expr_reference_unadjusted.reindex(columns=design.index)
+            weights_un_ref_input = (weights_unadjusted_df.reindex(
+                index=expr_un_ref_input.index, columns=design.index)
+                if not weights_unadjusted_df.empty else None)
+            expr_un_ref, weights_un_ref, _coverage_un_ref = filter_sites_by_sample_coverage(
+                expr_un_ref_input, design, min_samples_per_group,
+                sample_weights=weights_un_ref_input,
+                family=f"unadjusted-with-reference {gB} vs {gA}")
+            if not expr_un_ref.empty:
+                res_un_ref = run_limma_py(
+                    expr_un_ref, design, sample_weights=weights_un_ref,
+                    skip_eb=skip_eb, min_sites_eb=min_sites_eb,
+                    eb_d0_floor=eb_d0_floor, eb_d0_ceil=eb_d0_ceil,
+                    min_samples_per_group=None)
+                res_un_ref["contrast"] = f"{gB}_vs_{gA}"
+                res_un_ref["protein_adjusted"] = False
+                res_un_ref = _add_welch(res_un_ref, expr_un_ref)
+                res_un_ref = add_differential_calls(
+                    res_un_ref, alpha=diff_alpha, fc_gate=diff_fc_gate,
+                    logfc_thresh=diff_logfc_thresh,
+                    mad_multiplier=diff_mad_multiplier)
+                if not res_un_ref.empty:
+                    final_unadjusted_with_ref_list.append(res_un_ref.reset_index())
+
+        # Persist all primary contrasts accumulated so far BEFORE starting the
+        # expensive optional validation for this contrast. The callback is a
+        # read-only checkpoint: no result table or model input is modified.
+        if run_permutation and primary_checkpoint is not None:
+            checkpoint_df, checkpoint_unadj_df = assemble_primary_results()
+            primary_checkpoint(checkpoint_df, checkpoint_unadj_df)
+        if run_permutation and comparison_checkpoint is not None:
+            comparison_unadj, comparison_qc = assemble_comparison_results()
+            comparison_checkpoint(comparison_unadj, comparison_qc)
 
         # --- optional batch-stratified permutation validation (adjusted set) ---
         if run_permutation and not expr_pw.empty:
             perm_res = permutation_limma(
                 expr_pw, design, weights_gr,
                 n_perm=n_perm, alpha=perm_alpha, logfc_thresh=perm_logfc_thresh,
+                fc_gate=perm_fc_gate, mad_multiplier=perm_mad_multiplier,
                 exact_threshold=perm_exact_threshold, seed=perm_seed,
                 skip_eb=skip_eb, min_sites_eb=min_sites_eb,
-                eb_d0_floor=eb_d0_floor, eb_d0_ceil=eb_d0_ceil)
+                eb_d0_floor=eb_d0_floor, eb_d0_ceil=eb_d0_ceil,
+                min_samples_per_group=min_samples_per_group)
             rec = None
             if perm_res is not None:
                 rec = {k: v for k, v in perm_res.items() if k != 'perm_counts'}
@@ -2423,7 +3429,8 @@ def statistics(df: pd.DataFrame,
                     expr_pw, design, weights_gr,
                     n_perms=perm_calib_perms, seed=perm_seed,
                     skip_eb=skip_eb, min_sites_eb=min_sites_eb,
-                    eb_d0_floor=eb_d0_floor, eb_d0_ceil=eb_d0_ceil)
+                    eb_d0_floor=eb_d0_floor, eb_d0_ceil=eb_d0_ceil,
+                    min_samples_per_group=min_samples_per_group)
                 if calib is not None:
                     calib_df, calib_summary = calib
                     calib_df['contrast'] = f"{gB}_vs_{gA}"
@@ -2440,7 +3447,8 @@ def statistics(df: pd.DataFrame,
                     logfc_thresh=perm_logfc_thresh,
                     fc_thresh_frac=spike_fc_thresh_frac, seed=perm_seed,
                     skip_eb=skip_eb, min_sites_eb=min_sites_eb,
-                    eb_d0_floor=eb_d0_floor, eb_d0_ceil=eb_d0_ceil)
+                    eb_d0_floor=eb_d0_floor, eb_d0_ceil=eb_d0_ceil,
+                    min_samples_per_group=min_samples_per_group)
                 if spk is not None and not spk.empty:
                     spk['contrast'] = f"{gB}_vs_{gA}"
                     spike_frames.append(spk)
@@ -2454,177 +3462,26 @@ def statistics(df: pd.DataFrame,
     spikein_df = (pd.concat(spike_frames, ignore_index=True)
                   if spike_frames else pd.DataFrame())
 
-    final_unadj_df = (pd.concat(final_unadj_list, ignore_index=True)
-                      if final_unadj_list else pd.DataFrame())
+    final_df, final_unadj_df = assemble_primary_results()
+    if return_unadjusted_comparison:
+        comparison_unadj_df, comparison_qc_df = assemble_comparison_results()
+    else:
+        comparison_unadj_df, comparison_qc_df = pd.DataFrame(), pd.DataFrame()
 
-    if not final_df_list and final_unadj_df.empty:
+    def with_comparison(output):
+        result = output + ((protein_reference_df,) if return_protein_reference else ())
+        if return_unadjusted_comparison:
+            result += (comparison_unadj_df, comparison_qc_df, weights_unadjusted_df)
+        return result
+
+    if final_df.empty and final_unadj_df.empty:
         logger.warning("No contrast could be computed.")
-        return (pd.DataFrame(), expr_all, expr_corrected, df_site, weights_df,
-                design, noagg, perm_df, perm_pvals_df, spikein_df, pd.DataFrame())
+        output = (pd.DataFrame(), expr_all, expr_corrected, df_site, weights_df,
+                  design, noagg, perm_df, perm_pvals_df, spikein_df, pd.DataFrame())
+        return with_comparison(output)
 
-    final_df = pd.concat(final_df_list, ignore_index=True) if final_df_list else pd.DataFrame()
-
-    # Amino-acid label of the modification as a separate result column
-    # (type-level analysis: it is not part of the site key).
-    psm_out_cols = ["site", "n_psm", "n_batches"] + (
-        ["mod_AA"] if "mod_AA" in psm_stats.columns else [])
-
-    if not final_df.empty:
-        if method in ('median', 'median_plain'):
-            if type_experiment == 'phospho enrichment':
-                # One annotation row per site: a peptide may carry several
-                # (charge, isotope_error) PSM variants, and a naive
-                # drop_duplicates() keeps ALL of them, duplicating every
-                # site row (identical statistics) in the final table. Keep
-                # the variant with the most PSMs as the representative.
-                annot_cols = [c for c in ["site", "n_psm", "n_batches", "peptide",
-                                          'isotope_error', 'charge', 'peptide_clean']
-                              if c in df.columns]
-                annot = df[annot_cols].copy()
-                if {'charge', 'isotope_error'}.issubset(annot.columns):
-                    combo = (df.groupby(['site', 'charge', 'isotope_error'],
-                                        dropna=False)
-                               .size().reset_index(name='_psm_variant_n'))
-                    combo = (combo.sort_values('_psm_variant_n', ascending=False)
-                                  .drop_duplicates('site')
-                                  .drop(columns='_psm_variant_n'))
-                    annot = (annot.drop(columns=['charge', 'isotope_error'])
-                                  .drop_duplicates('site')
-                                  .merge(combo, on='site', how='left'))
-                else:
-                    annot = annot.drop_duplicates('site')
-                final_df = final_df.merge(annot, left_on='site',
-                                          right_on='site', how="left")
-            else:
-                final_df = final_df.merge(psm_stats[psm_out_cols],
-                                          on="site", how="left")
-        elif method == 'aggregate':
-            final_df = final_df.merge(psm_stats[psm_out_cols],
-                                      on="site", how="left")
-
-    if not final_unadj_df.empty:
-        final_unadj_df = final_unadj_df.merge(psm_stats[psm_out_cols],
-                                              on="site", how="left")
-
-    return (final_df, expr_all, expr_corrected, df_site, weights_df, design,
-            noagg, perm_df, perm_pvals_df, spikein_df, final_unadj_df)
+    output = (final_df, expr_all, expr_corrected, df_site, weights_df, design,
+              noagg, perm_df, perm_pvals_df, spikein_df, final_unadj_df)
+    return with_comparison(output)
 
 
-def diagnose_protein_correction(expr_raw: pd.DataFrame,
-                                expr_adj: pd.DataFrame,
-                                design: pd.DataFrame,
-                                weights_raw: Optional[pd.DataFrame] = None,
-                                weights_adj: Optional[pd.DataFrame] = None,
-                                alpha: float = 0.05,
-                                logfc_thresh: float = 1.0,
-                                cancel_frac: float = 0.5,
-                                coef_name: str = "Condition",
-                                **lm_kwargs) -> pd.DataFrame:
-    """Per-site diagnosis of what the protein-abundance correction changed
-    for ONE contrast.
-
-    Runs the SAME testing procedure (run_limma_py: WLS + EB moderation + BH)
-    twice on the same design: once on the uncorrected site values
-    (`expr_raw`) and once on the protein-adjusted values
-    (`expr_adj = site - protein`), then classifies every site:
-
-      "retained"            - hit before AND after the correction;
-      "protein_driven"      - hit before, but the adjusted logFC collapsed
-                              (|logFC_adj| <= cancel_frac * |logFC_raw|):
-                              the old signal was the protein's own change
-                              canceling out in the site/protein ratio;
-      "power_loss"          - hit before, logFC largely unchanged, but the
-                              p-value degraded: wider SE from the propagated
-                              protein variance and/or fewer observations;
-      "lost_observations"   - fittable before, not fittable after
-                              (status != "ok"): NaN in the protein reference
-                              propagated into the adjusted site values and
-                              the site no longer reaches rank+1 observations;
-      "no_protein_reference"- site absent from expr_adj entirely (it belongs
-                              to the *_not_protein_adjusted result family);
-      "gained"              - not a hit before, hit after (correction removed
-                              protein-driven noise / biological covariation);
-      "not_significant"     - not a hit in either analysis.
-
-    `logFC_protein` = logFC_raw - logFC_adj is the implied log-FC of the
-    protein itself (how much of the raw site change the protein explains).
-
-    Parameters
-    ----------
-    expr_raw : site x sample matrix WITHOUT protein adjustment, restricted
-               (or not) to the samples of this contrast's design.
-    expr_adj : site x sample matrix WITH protein adjustment (expr_corrected).
-    design   : design DataFrame of the contrast (index = samples), the same
-               object that was passed to run_limma_py for this contrast.
-    weights_raw / weights_adj : matching precision matrices (optional). Pass
-               the corrected weights as weights_adj, otherwise the two runs
-               differ also by the weighting and the diagnosis conflates the
-               variance propagation with the subtraction itself.
-    cancel_frac : fraction of the raw |logFC| below which the adjusted
-               |logFC| counts as "collapsed" (default 0.5).
-    lm_kwargs : forwarded to run_limma_py (skip_eb, min_sites_eb, ...).
-
-    Returns a per-site DataFrame with both result sets and the classification.
-    """
-    cols = [s for s in design.index if s in expr_raw.columns or s in expr_adj.columns]
-    if not cols:
-        logger.warning("diagnose_protein_correction: no overlapping samples "
-                       "between expr matrices and design.")
-        return pd.DataFrame()
-
-    expr_raw_al = expr_raw.reindex(columns=cols)
-    expr_adj_al = expr_adj.reindex(columns=cols)
-
-    def _w(w, ref):
-        if w is None or w.empty:
-            return None
-        return w.reindex(index=ref.index, columns=cols)
-
-    res_raw = run_limma_py(expr_raw_al, design.loc[cols],
-                           sample_weights=_w(weights_raw, expr_raw_al),
-                           coef_name=coef_name, **lm_kwargs)
-    res_adj = run_limma_py(expr_adj_al, design.loc[cols],
-                           sample_weights=_w(weights_adj, expr_adj_al),
-                           coef_name=coef_name, **lm_kwargs)
-
-    def _is_hit(res):
-        if res.empty:
-            return pd.Series(dtype=bool)
-        return ((res["adj.P.Val"] < alpha) &
-                (res["logFC"].abs() >= logfc_thresh)).fillna(False)
-
-    all_sites = expr_raw_al.index.union(expr_adj_al.index)
-    out = pd.DataFrame(index=all_sites)
-    for tag, res in (("raw", res_raw), ("adj", res_adj)):
-        if res.empty:
-            continue
-        cols_take = ["logFC", "P.Value", "adj.P.Val", "status", "n_obs"]
-        sub = res[cols_take].rename(columns={c: f"{c}_{tag}" for c in cols_take})
-        out = out.join(sub)
-
-    hit_raw = _is_hit(res_raw).reindex(all_sites).fillna(False)
-    hit_adj = _is_hit(res_adj).fillna(False).reindex(all_sites).fillna(False)
-    out["hit_raw"] = hit_raw.to_numpy()
-    out["hit_adj"] = hit_adj.to_numpy()
-    out["logFC_protein"] = out["logFC_raw"] - out["logFC_adj"]
-
-    in_adj = all_sites.isin(expr_adj_al.index)
-    ok_raw = out["status_raw"] == "ok"
-    ok_adj = out["status_adj"] == "ok"
-    collapsed = (out["logFC_adj"].abs() <=
-                 cancel_frac * out["logFC_raw"].abs()).fillna(False)
-
-    cat = pd.Series("not_significant", index=all_sites, dtype=object)
-    cat[~in_adj] = "no_protein_reference"
-    cat[in_adj & ok_raw & ~ok_adj] = "lost_observations"
-    cat[hit_raw & hit_adj] = "retained"
-    cat[~hit_raw & hit_adj] = "gained"
-    lost = hit_raw & ~hit_adj
-    cat[lost & collapsed] = "protein_driven"
-    cat[lost & ~collapsed & ok_adj] = "power_loss"
-    out["category"] = cat
-
-    counts = out["category"].value_counts()
-    logger.info("diagnose_protein_correction: " +
-                ", ".join(f"{k}={v}" for k, v in counts.items()))
-    return out.reset_index(names="site")

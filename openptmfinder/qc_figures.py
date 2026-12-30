@@ -14,6 +14,8 @@ files the pipeline writes into its output directory:
   4. Group variance diagnostics (median log2 variance ratio and the
      fraction of >2-fold sites per contrast) from
      permutation_<method>_<tag>.csv (columns written by calc_stats.py)
+  5. Permutation null distribution of the hit count with the observed
+     count marked (perm_counts column of permutation_<method>_<tag>.csv)
 
 Outputs one combined 2x2 overview figure and one figure per panel, as PNG
 and PDF, into --out (default: <dir>/qc_figures).
@@ -33,7 +35,6 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-from matplotlib.backends.backend_pdf import PdfPages
 from scipy import stats as sstats
 
 PALETTE = ["#1d4e89", "#2a9d8f", "#e07a5f", "#7b2cbf", "#00b4d8",
@@ -97,45 +98,118 @@ def short_contrast(con):
 
 # ------------------------------------------------------------ panel 1
 def fig_spikein(path, ax_tpr=None, ax_fp=None):
-    """Spike-in power: TPR (FC-gated solid, p-only dashed) + mean FP."""
+    """Spike-in power and false-positive behaviour.
+
+    Left:  TPR vs the spiked |log2FC| (solid = the reporting rule,
+           adj.P.Val < alpha AND |logFC| >= gate; dashed = p-only power).
+           The FC gate is ADAPTIVE per effect size (fc_thresh_used =
+           min(logfc_thresh, 0.5*effect)), so the gate of every point is
+           written into the x tick labels - the power curve is only
+           interpretable together with its gate.
+    Right: false positives among NON-spiked sites vs the FC gate actually
+           used for the row (fc_thresh_used), NOT vs the spiked effect:
+           FP is a property of the permuted null and the reporting gate,
+           not of the spike magnitude. Plotting it against effect_size and
+           annotating the gate mislabels every point (a point at x=2.0
+           would carry the label 'FC>=1.0'). Points = individual
+           replicates (jittered) - with few replicates the MEAN hides the
+           heavy tail (single labelings can yield hundreds of FPs), so the
+           line is the MEDIAN; the right axis shows the median empirical
+           FDR with the nominal alpha reference. A top axis maps each gate
+           back to the spike size it was measured in. Rows sharing a gate
+           (effect >= 2*logfc_thresh) are pooled within the gate.
+    """
     df = pd.read_csv(path)
     if df.empty or "tpr" not in df.columns:
         print("  [skip] spike-in table empty or has no 'tpr' column")
         return None
     own = ax_tpr is None
     if own:
-        fig, (ax_tpr, ax_fp) = plt.subplots(1, 2, figsize=(11, 4.2))
-    for i, (con, g) in enumerate(df.groupby("contrast")):
+        fig, (ax_tpr, ax_fp) = plt.subplots(1, 2, figsize=(12.5, 4.6))
+    ax_fp2 = ax_fp.twinx()
+
+    contrasts = list(df.groupby("contrast"))
+    n_con = len(contrasts)
+    for i, (con, g) in enumerate(contrasts):
         color = PALETTE[i % len(PALETTE)]
         lab = short_contrast(con)
+        # ---- power vs the spiked effect ----
         gg = g.groupby("effect_size")
         eff = gg.size().index.to_numpy(dtype=float)
         tpr = gg["tpr"].mean().reindex(eff).to_numpy()
         tpr_lo = gg["tpr"].min().reindex(eff).to_numpy()
         tpr_hi = gg["tpr"].max().reindex(eff).to_numpy()
-        fp = gg["n_false_pos"].mean().reindex(eff).to_numpy()
-        ax_tpr.fill_between(eff, tpr_lo, tpr_hi, color=color, alpha=0.15)
-        ax_tpr.plot(eff, tpr, "o-", color=color, label=lab)
+        ok = np.isfinite(tpr)
+        ax_tpr.fill_between(eff[ok], tpr_lo[ok], tpr_hi[ok],
+                            color=color, alpha=0.15)
+        ax_tpr.plot(eff[ok], tpr[ok], "o-", color=color, label=lab)
         if "tpr_pval" in g.columns:
-            ax_tpr.plot(eff, gg["tpr_pval"].mean().reindex(eff).to_numpy(),
-                        "s--", color=color, alpha=0.55,
+            tpr_p = gg["tpr_pval"].mean().reindex(eff).to_numpy()
+            ax_tpr.plot(eff[ok], tpr_p[ok], "s--", color=color, alpha=0.55,
                         label=f"{lab} (p-only)")
-        ax_fp.plot(eff, fp, "o-", color=color, label=lab)
-        thr = gg["fc_thresh_used"].mean().reindex(eff).to_numpy()
-        for x, y, t in zip(eff, fp, thr):
-            ax_fp.annotate(f"FC≥{t:g}", (x, y), textcoords="offset points",
-                           xytext=(0, 6), fontsize=7, ha="center",
-                           color=color)
-    ax_tpr.set_xlabel("spiked |log2FC|")
+        # ---- false positives vs the gate actually used ----
+        gx = g.groupby("fc_thresh_used")
+        gates = gx.size().index.to_numpy(dtype=float)
+        jitter = (i - (n_con - 1) / 2.0) * 0.02
+        for gate, sub in gx:
+            ax_fp.scatter(np.full(len(sub), gate + jitter),
+                          sub["n_false_pos"], s=14, color=color, alpha=0.45,
+                          edgecolors="none", zorder=2)
+        ax_fp.plot(gates, gx["n_false_pos"].median().reindex(gates),
+                   "o-", color=color, label=lab, zorder=3)
+        if "empirical_fdr" in g.columns:
+            ax_fp2.plot(gates,
+                        gx["empirical_fdr"].median().reindex(gates),
+                        "s:", color=color, alpha=0.8,
+                        label=f"{lab} (median FDR)")
+
+    # gates are identical across contrasts: write them into the tick labels
+    gate_of_eff = df.groupby("effect_size")["fc_thresh_used"].first()
+    ax_tpr.set_xticks(list(gate_of_eff.index))
+    ax_tpr.set_xticklabels([f"{e:g}\nFC≥{gt:g}"
+                            for e, gt in gate_of_eff.items()], fontsize=8)
+    ax_tpr.set_xlabel("spiked |log2FC|  (reporting FC gate below)")
     ax_tpr.set_ylabel("TPR (recovery rate)")
     ax_tpr.set_ylim(-0.03, 1.08)
     ax_tpr.set_title("Spike-in power")
     ax_tpr.grid(alpha=0.3)
-    ax_fp.set_xlabel("spiked |log2FC|")
-    ax_fp.set_ylabel("mean false positives per replicate")
+    ax_tpr.legend(fontsize=8, loc="lower right")
+
+    all_gates = np.sort(df["fc_thresh_used"].unique())
+    ax_fp.set_xticks(all_gates)
+    ax_fp.set_xticklabels([f"{gt:g}" for gt in all_gates], fontsize=8)
+    ax_fp.set_xlim(all_gates[0] - 0.06, all_gates[-1] + 0.06)
+    ax_fp.set_yscale("symlog", linthresh=10, linscale=1)
+    ymax = max(float(df["n_false_pos"].max()) * 1.35, 15.0)
+    ax_fp.set_ylim(-1, ymax)
+    ticks = [t for t in (0, 1, 3, 10, 30, 100, 300) if t <= ymax]
+    ax_fp.set_yticks(ticks)
+    ax_fp.set_yticklabels([str(t) for t in ticks])
+    ax_fp.minorticks_off()
+    ax_fp.set_xlabel("reporting FC gate (|log2FC| ≥)")
+    ax_fp.set_ylabel("false positives per replicate\n"
+                     "(points = replicates, line = median)")
     ax_fp.set_title("False positives on the permuted null")
     ax_fp.grid(alpha=0.3)
-    ax_fp.legend(fontsize=8)
+    # map every gate back to the spike size it was measured at
+    eff_of_gate = df.groupby("fc_thresh_used")["effect_size"].mean()
+    ax_top = ax_fp.secondary_xaxis("top")
+    ax_top.set_xticks(list(eff_of_gate.index))
+    ax_top.set_xticklabels([f"{e:g}" for e in eff_of_gate.values],
+                           fontsize=8)
+    ax_top.set_xlabel("spiked |log2FC| of the replicate", fontsize=8)
+
+    fdr_top = float(df.groupby(["contrast", "fc_thresh_used"])
+                    ["empirical_fdr"].median().max()) \
+        if "empirical_fdr" in df.columns else 0.0
+    ax_fp2.set_ylim(0, min(1.0, fdr_top * 1.3 + 0.02))
+    ax_fp2.set_ylabel("median empirical FDR")
+    ax_fp2.axhline(0.05, color="#c0392b", ls="--", lw=1,
+                   label="nominal FDR = 0.05")
+    h1, l1 = ax_fp.get_legend_handles_labels()
+    h2, l2 = ax_fp2.get_legend_handles_labels()
+    ax_fp.legend(h1 + h2, l1 + l2, fontsize=7, loc="upper left")
+
     if own:
         fig.suptitle(f"Spike-in sensitivity — {family_label(path, 'spikein_')}",
                      fontsize=11)
@@ -271,7 +345,8 @@ def fig_variance_diag(path, ax=None):
                     xytext=(0, 6 if v >= 0 else -18), ha="center",
                     fontsize=8)
     ax.set_xticks(range(len(cons)))
-    ax.set_xticklabels(cons, rotation=15, ha="right")
+    ax.set_xticklabels([short_contrast(c) for c in cons],
+                       rotation=15, ha="right")
     ax.set_ylabel("median log2(var_groupB / var_groupA)")
     ax.set_title("Group residual-variance diagnostic "
                  "(pooled-variance assumption)")
@@ -283,6 +358,78 @@ def fig_variance_diag(path, ax=None):
     return True
 
 
+# ------------------------------------------------------------ panel 5
+def fig_perm_null(path, axes=None):
+    """Permutation null distribution of the hit count per contrast.
+
+    Histogram of hits under batch-stratified label permutation with the
+    observed hit count marked. The x-axis is symlog (linear to 10, log
+    above): the bulk of labelings gives 0-3 hits, but the heavy right tail
+    (rare labelings aligned with latent sample structure producing
+    hundreds of "null" hits) is exactly the part that matters for the
+    permutation p-value and the empirical FDR - both are annotated
+    together with the null mean/p95/max.
+    """
+    df = pd.read_csv(path)
+    need = {"perm_counts", "obs_hits", "contrast"}
+    if df.empty or not need.issubset(df.columns):
+        print("  [skip] permutation summary lacks perm_counts/obs_hits")
+        return None
+    df = df.dropna(subset=["perm_counts"])
+    if df.empty:
+        print("  [skip] permutation summary: perm_counts empty")
+        return None
+    own = axes is None
+    if own:
+        fig, axes = plt.subplots(1, len(df), figsize=(5.2 * len(df), 4.0),
+                                 squeeze=False)
+        axes = axes[0]
+    for ax, (_, r) in zip(np.ravel(axes), df.iterrows()):
+        try:
+            counts = np.array([float(x) for x in str(r["perm_counts"])
+                               .split(";") if x.strip() != ""])
+        except ValueError:
+            continue
+        counts = counts[np.isfinite(counts)]
+        if counts.size == 0:
+            continue
+        obs = float(r["obs_hits"])
+        xmax = max(counts.max(), obs) * 1.05
+        bins = np.unique(np.concatenate([np.arange(0, 11),
+                                         np.geomspace(10, xmax, 24)]))
+        ax.hist(counts, bins=bins, color="#1d4e89", alpha=0.75)
+        ax.axvline(obs, color="#e07a5f", ls="--", lw=1.5,
+                   label=f"observed = {obs:g}")
+        # log-y: the heavy right tail (single-digit labeling counts) is the
+        # informative part and is invisible on a linear count scale
+        ax.set_yscale("log")
+        ax.set_ylim(0.8, None)
+        ax.set_xscale("symlog", linthresh=10, linscale=1)
+        xt = [t for t in (0, 1, 3, 10, 30, 100, 300, 500) if t <= xmax]
+        ax.set_xticks(xt)
+        ax.set_xticklabels([str(t) for t in xt], fontsize=8)
+        ax.minorticks_off()
+        ax.set_xlabel("hits under permuted labels")
+        ax.set_ylabel("# labelings")
+        title = f"{short_contrast(r['contrast'])}\n"
+        if "perm_pval" in r and pd.notna(r["perm_pval"]):
+            title += f"perm p = {r['perm_pval']:.3g}"
+        if "empirical_fdr" in r and pd.notna(r["empirical_fdr"]):
+            title += f" · empirical FDR = {r['empirical_fdr']:.3g}"
+        title += (f"\nnull: mean={counts.mean():.1f}, "
+                  f"p95={np.percentile(counts, 95):.0f}, "
+                  f"max={counts.max():.0f} of {counts.size:,}")
+        ax.set_title(title, fontsize=8)
+        ax.legend(fontsize=8, loc="upper right")
+    if own:
+        fig.suptitle(f"Permutation null of the hit count — "
+                     f"{family_label(path, 'permutation_')}", fontsize=11)
+        fig.tight_layout(rect=[0, 0, 1, 0.94])
+        return fig
+    return True
+
+
+# ------------------------------------------- RT isomer diagnostics
 # ---------------------------------------------------------------- main
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -323,15 +470,19 @@ def main():
     f4 = fig_variance_diag(p_perm) if p_perm else None
     if f4:
         save(f4, out_dir, "qc4_group_variance", args.formats)
+    f5 = fig_perm_null(p_perm) if p_perm else None
+    if f5:
+        save(f5, out_dir, "qc5_permutation_null", args.formats)
 
     # combined overview
-    made = [f is not None for f in (f1, f2, f3, f4)]
+    made = [f is not None for f in (f1, f2, f3, f4, f5)]
     if not any(made):
         print("No panels could be built - nothing to combine.")
         return 1
     print("\nCombined overview:")
-    fig = plt.figure(figsize=(16, 12))
-    gs = fig.add_gridspec(2, 2, hspace=0.5, wspace=0.32)
+    fig = plt.figure(figsize=(16, 16))
+    gs = fig.add_gridspec(3, 2, hspace=0.55, wspace=0.32,
+                          height_ratios=[1, 1, 0.9])
     if made[0]:
         sub = gs[0, 0].subgridspec(1, 2)
         fig_spikein(p_spike,
@@ -355,13 +506,20 @@ def main():
                                   for j in range(ncols)])
     if made[3]:
         fig_variance_diag(p_perm, ax=fig.add_subplot(gs[1, 1]))
+    if made[4]:
+        nnull = int(pd.read_csv(p_perm)["perm_counts"].notna().sum())
+        sub = gs[2, :].subgridspec(1, nnull)
+        fig_perm_null(p_perm,
+                      axes=[fig.add_subplot(sub[0, j])
+                            for j in range(nnull)])
     fig.suptitle("Statistics QC overview", fontsize=13)
     save(fig, out_dir, "qc_overview", args.formats)
 
     if not all(made):
         missing = [name for name, ok in
                    zip(("spike-in", "p-value calibration", "Welch agreement",
-                        "variance diagnostic"), made) if not ok]
+                        "variance diagnostic", "permutation null"), made)
+                   if not ok]
         print(f"\nNote: panels missing for: {', '.join(missing)} "
               f"(run the pipeline with run_permutation/run_spikein enabled "
               f"and a current calc_stats.py to produce all inputs).")
